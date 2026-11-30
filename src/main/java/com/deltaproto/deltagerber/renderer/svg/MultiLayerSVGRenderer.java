@@ -2302,12 +2302,18 @@ public class MultiLayerSVGRenderer {
             //    the whole board (hundreds of MB); per-layer jobs bound peak memory by
             //    the largest single layer. Each layer is rendered in its own mm frame
             //    and placed on the canvas by the same px<->mm mapping as the board.
+            //    Negative copper is resolved HERE, against the whole set: a plane layer rendered
+            //    on its own has no board to stop at, so its copper would fill its own bounding
+            //    box — and when the designer plots the stack-up table on every layer, that box is
+            //    the whole sheet: one dark slab over the table this image exists to show.
+            //    The board in step 2 takes the same list, so the outline is resolved once.
+            List<Layer> underlayLayers = positiveImages(layers);
             BufferedImage underlay = new BufferedImage(canvasW, canvasH, BufferedImage.TYPE_INT_ARGB);
             Graphics2D ug = underlay.createGraphics();
             try {
                 ug.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                         RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-                for (Layer l : layers) {
+                for (Layer l : underlayLayers) {
                     BoundingBox lb = l.getBoundingBox();
                     if (!lb.isValid()) continue;
                     Layer copy = l.isGerber()
@@ -2348,7 +2354,9 @@ public class MultiLayerSVGRenderer {
             //    text must stay readable, so geometry orientation is preserved).
             PngWithScale board = null;
             try {
-                board = renderRealisticSidePngWithScale(layers, side,
+                // The set already resolved: a converted plane is not converted twice, and still
+                // declares negative, so the outline resolves from the same evidence as before.
+                board = renderRealisticSidePngWithScale(underlayLayers, side,
                         Math.min(canvasW, MAX_THUMBNAIL_DIMENSION_PX), 0, false);
             } catch (Exception | OutOfMemoryError e) {
                 // No outline and none derivable — the overview degrades to the
