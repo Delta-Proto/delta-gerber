@@ -311,7 +311,7 @@ class ViaInPadHdiTest {
         assertEquals(1, s.getExcludedBySpan());
         assertFalse(s.isSpanUnknown());
         assertEquals("board-F_Paste.gbr", s.getFillPadKinds().get(0).getPasteFileName());
-        assertEquals(ViaInPadVerdict.FILL, spec.getViaInPadVerdict(), "a ball land is no marginal pad");
+        assertEquals(ViaInPadVerdict.REVIEW, spec.getViaInPadVerdict(), "one land is no array of them");
     }
 
     @Test
@@ -322,16 +322,18 @@ class ViaInPadHdiTest {
     }
 
     // ------------------------------------------------------------------------
-    // The three-way verdict: one or two marginal fill pads are a review, not a fill
+    // The three-way verdict: an array of small lands is a fill, any other open hole a review
     // ------------------------------------------------------------------------
 
-    /** ⌀0.3 mm via in a 1.2 mm square land: 1.44 mm² and ratio 20 — fill, but only just. */
+    /** ⌀0.3 mm via in a 1.2 mm square land: 1.44 mm² and ratio 20 — not thermal, but only just. */
     private static final double MARGINAL_SIDE = 1.2;
-    /** ⌀0.3 mm via in a 0.5 mm square land: 0.25 mm², nowhere near thermal. */
+    /** ⌀0.3 mm via in a 0.5 mm square land: 0.25 mm², a small land. */
     private static final double SMALL_SIDE = 0.5;
+    /** ⌀0.3 mm via in a 1.0 mm square land: 1.0 mm², a passive's land. */
+    private static final double MID_SIDE = 1.0;
 
     /** One rectangular top land per entry {@code {side, x, y}}, a ⌀0.3 mm via in each, plus a thermal 5 mm land. */
-    private static ViaInPadSummary lands(DrillSpan span, double[]... lands) {
+    private static ViaInPadResult landsResult(DrillSpan span, double[]... lands) {
         StringBuilder body = new StringBuilder("%FSLAX46Y46*%\n%MOMM*%\n%ADD10R,5.000000X5.000000*%\n"
                 + "D10*\nX80000000Y80000000D03*\n");
         List<double[]> holes = new ArrayList<>();
@@ -346,7 +348,20 @@ class ViaInPadHdiTest {
         GerberDocument top = new GerberParser().parse(body + "M02*\n");
         top.setFileName("top.gtp");
         return ViaInPadDetector.detect(List.of(top), List.of(),
-                List.of(drill(span, 0.3, holes.toArray(double[][]::new))), 4).summarize();
+                List.of(drill(span, 0.3, holes.toArray(double[][]::new))), 4);
+    }
+
+    private static ViaInPadSummary lands(DrillSpan span, double[]... lands) {
+        return landsResult(span, lands).summarize();
+    }
+
+    /** {@code count} lands of one size in a row, 2 mm apart. */
+    private static double[][] row(double side, int count) {
+        double[][] lands = new double[count][];
+        for (int i = 0; i < count; i++) {
+            lands[i] = new double[]{side, 10 + 2 * i, 10};
+        }
+        return lands;
     }
 
     private static final DrillSpan THROUGH = new DrillSpan(1, 4);
@@ -360,79 +375,78 @@ class ViaInPadHdiTest {
     }
 
     @Test
-    void oneMarginalPadIsAReview() {
-        ViaInPadSummary s = lands(THROUGH, new double[]{MARGINAL_SIDE, 10, 10});
+    void anArrayOfSmallLandsIsFill() {
+        ViaInPadSummary s = lands(THROUGH, row(SMALL_SIDE, 4));
+        assertEquals(4, s.getFillPads());
+        assertEquals(ViaInPadVerdict.FILL, s.getVerdict());
+        assertTrue(s.getFillPadKinds().get(0).isFillLandArray());
+    }
+
+    @Test
+    void threeSmallLandsAreAReview() {
+        ViaInPadSummary s = lands(THROUGH, row(SMALL_SIDE, 3));
         assertEquals(ViaInPadVerdict.REVIEW, s.getVerdict());
         assertTrue(s.requiresFilledAndCapped(), "the strict boolean keeps its meaning");
-        assertTrue(s.getFillPadKinds().get(0).isMarginal());
+        assertFalse(s.getFillPadKinds().get(0).isFillLandArray());
     }
 
     @Test
-    void twoMarginalPadsAreStillAReview() {
-        ViaInPadSummary s = lands(THROUGH, new double[]{MARGINAL_SIDE, 10, 10}, new double[]{MARGINAL_SIDE, 20, 10});
-        assertEquals(2, s.getFillPads());
-        assertEquals(ViaInPadVerdict.REVIEW, s.getVerdict());
-    }
-
-    @Test
-    void threeMarginalPadsAreFill() {
-        ViaInPadSummary s = lands(THROUGH, new double[]{MARGINAL_SIDE, 10, 10},
-                new double[]{MARGINAL_SIDE, 20, 10}, new double[]{MARGINAL_SIDE, 30, 10});
-        assertEquals(ViaInPadVerdict.FILL, s.getVerdict());
-    }
-
-    @Test
-    void oneClearlySmallPadIsFill() {
+    void oneSmallLandIsAReview() {
         ViaInPadSummary s = lands(THROUGH, new double[]{SMALL_SIDE, 10, 10});
         assertEquals(1, s.getFillPads());
-        assertEquals(ViaInPadVerdict.FILL, s.getVerdict());
+        assertEquals(ViaInPadVerdict.REVIEW, s.getVerdict());
         assertFalse(s.getFillPadKinds().get(0).isMarginal());
     }
 
     @Test
-    void aSmallPadBesideAMarginalOneIsFill() {
-        ViaInPadSummary s = lands(THROUGH, new double[]{MARGINAL_SIDE, 10, 10}, new double[]{SMALL_SIDE, 20, 10});
-        assertEquals(ViaInPadVerdict.FILL, s.getVerdict());
+    void manyMidSizeLandsAreAReview() {
+        // Thirteen 1 mm² lands with a via each: what an employee set back to "no fill" in practice.
+        ViaInPadSummary s = lands(THROUGH, row(MID_SIDE, 13));
+        assertEquals(13, s.getFillPads());
+        assertEquals(ViaInPadVerdict.REVIEW, s.getVerdict());
+    }
+
+    @Test
+    void strayLandsOfDifferentSizesAreAReview() {
+        ViaInPadSummary s = lands(THROUGH, new double[]{0.4, 10, 10}, new double[]{0.45, 12, 10},
+                new double[]{0.5, 14, 10}, new double[]{0.55, 16, 10});
+        assertEquals(ViaInPadVerdict.REVIEW, s.getVerdict(), "four small lands, no four alike");
+    }
+
+    @Test
+    void anArrayBesideOtherPadsIsStillFill() {
+        double[][] lands = java.util.Arrays.copyOf(row(SMALL_SIDE, 4), 5);
+        lands[4] = new double[]{MARGINAL_SIDE, 40, 40};
+        assertEquals(ViaInPadVerdict.FILL, lands(THROUGH, lands).getVerdict());
     }
 
     @Test
     void theVerdictJudgesPadsTheListingLeftOut() {
-        GerberDocument top = paste("top.gtp", 0.25, p(10, 10));
-        ViaInPadResult r = ViaInPadDetector.detect(List.of(top), List.of(),
-                List.of(drill(THROUGH, MICRO, p(10, 10))), 4);
+        ViaInPadResult r = landsResult(THROUGH, row(SMALL_SIDE, 4));
         assertEquals(ViaInPadVerdict.FILL, r.summarize(ViaInPadPolicy.DEFAULT, 0).getVerdict());
         assertTrue(r.summarize(ViaInPadPolicy.DEFAULT, 0).getFillPadKinds().isEmpty());
     }
 
     @Test
-    void thePolicyHoldsWhereAReviewEnds() {
-        ViaInPadPolicy wide = new ViaInPadPolicy(2, 25.0, 2.0, 2, 10.0);
-        assertEquals(ViaInPadPolicy.DEFAULT_MAX_REVIEW_FILL_PADS, ViaInPadPolicy.DEFAULT.getMaxReviewFillPads());
-        assertEquals(ViaInPadPolicy.DEFAULT_REVIEW_MARGIN_FACTOR, ViaInPadPolicy.DEFAULT.getReviewMarginFactor());
+    void thePolicyHoldsWhereAFillStarts() {
+        assertEquals(ViaInPadPolicy.DEFAULT_MAX_FILL_LAND_AREA_MM2, ViaInPadPolicy.DEFAULT.getMaxFillLandAreaMm2());
+        assertEquals(ViaInPadPolicy.DEFAULT_MIN_FILL_LANDS, ViaInPadPolicy.DEFAULT.getMinFillLands());
+        assertTrue(ViaInPadPolicy.DEFAULT.isFillLandArray(0.2, 4));
+        assertFalse(ViaInPadPolicy.DEFAULT.isFillLandArray(0.2, 3));
+        assertFalse(ViaInPadPolicy.DEFAULT.isFillLandArray(0.5, 40));
         assertTrue(ViaInPadPolicy.DEFAULT.isMarginal(1.35, 19));
         assertFalse(ViaInPadPolicy.DEFAULT.isMarginal(0.05, 6));
         assertFalse(ViaInPadPolicy.DEFAULT.isMarginal(1.35, 12), "both numbers have to be close");
 
-        GerberDocument top = paste("top.gtp", 0.6, p(10, 10));     // 0.28 mm², ratio 4
-        ViaInPadResult r = ViaInPadDetector.detect(List.of(top), List.of(),
-                List.of(drill(THROUGH, 0.3, p(10, 10))), 4);
-        assertEquals(ViaInPadVerdict.FILL, r.summarize().getVerdict());
-        assertEquals(ViaInPadVerdict.REVIEW, r.summarize(wide, 10).getVerdict());
+        // Moved lines: every small land a fill, and mid-size lands counted as small.
+        ViaInPadResult one = landsResult(THROUGH, new double[]{SMALL_SIDE, 10, 10});
+        assertEquals(ViaInPadVerdict.FILL, one.summarize(new ViaInPadPolicy(2, 25.0, 2.0, 0.35, 1), 10).getVerdict());
+        ViaInPadResult mid = landsResult(THROUGH, row(MID_SIDE, 13));
+        assertEquals(ViaInPadVerdict.FILL, mid.summarize(new ViaInPadPolicy(2, 25.0, 2.0, 1.0, 4), 10).getVerdict());
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                () -> new ViaInPadPolicy(2, 25.0, 2.0, -1, 2.0));
+                () -> new ViaInPadPolicy(2, 25.0, 2.0, 0.35, 0));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                () -> new ViaInPadPolicy(2, 25.0, 2.0, 2, 0.5));
-    }
-
-    @Test
-    void reviewOffMakesEveryFillPadAFill() {
-        ViaInPadPolicy noReview = new ViaInPadPolicy(2, 25.0, 2.0, 0, 2.0);
-        GerberDocument top = new GerberParser().parse(
-                "%FSLAX46Y46*%\n%MOMM*%\n%ADD10R,1.200000X1.200000*%\nD10*\nX10000000Y10000000D03*\nM02*\n");
-        ViaInPadResult r = ViaInPadDetector.detect(List.of(top), List.of(),
-                List.of(drill(THROUGH, 0.3, p(10, 10))), 4);
-        assertEquals(ViaInPadVerdict.REVIEW, r.summarize().getVerdict());
-        assertEquals(ViaInPadVerdict.FILL, r.summarize(noReview, 10).getVerdict());
+                () -> new ViaInPadPolicy(2, 25.0, 2.0, -1, 4));
     }
 
     @Test
@@ -444,7 +458,6 @@ class ViaInPadHdiTest {
         assertEquals(0, lands(THROUGH, new double[]{SMALL_SIDE, 10, 10}).getFillPadsWithUnknownSpan());
     }
 
-    /** A Gerber X2 drill layer: each hole a flashed ⌀0.1 mm circle. */
     private static String x2Drill(String function, double... xy) {
         StringBuilder sb = new StringBuilder("%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction," + function + ",Drill*%\n"
                 + "%TF.FilePolarity,Positive*%\n%ADD10C,0.100000*%\nD10*\n");

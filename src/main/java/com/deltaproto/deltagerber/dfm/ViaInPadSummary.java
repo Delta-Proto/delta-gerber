@@ -63,7 +63,6 @@ public final class ViaInPadSummary {
         Objects.requireNonNull(policy, "policy");
         int thermal = 0;
         int unknownSpan = 0;
-        boolean allMarginal = true;
         Map<String, KindBuilder> kinds = new LinkedHashMap<>();
         for (ViaInPadGroup g : result.getGroups()) {
             if (g.isLikelyThermal(policy)) {
@@ -71,7 +70,6 @@ public final class ViaInPadSummary {
                 continue;
             }
             unknownSpan += g.isSpanKnown() ? 0 : 1;
-            allMarginal &= policy.isMarginal(g.getPadAreaMm2(), g.getPadToViaAreaRatio());
             String key = String.format(Locale.US, "%b|%b|%s|%s|%.4f|%.4f|%d", g.isTop(), g.isBottom(),
                     g.getPasteFileName(), g.getPadShape(), g.getPadAreaMm2(), g.getViaDiameterMm(),
                     g.getViaCount());
@@ -86,10 +84,11 @@ public final class ViaInPadSummary {
         list.sort(Comparator.comparingInt(PadKind::getPadCount).reversed()
                 .thenComparingDouble(PadKind::getPadAreaMm2));
         int keep = Math.max(0, Math.min(maxKinds, list.size()));
-        // Judged over every fill pad, not just the kinds the cap lets through.
+        // Judged over every kind, not just the ones the cap lets through: one array of small lands
+        // with a via in each makes the board a fill, anything less is a question for a person.
+        boolean array = list.stream().anyMatch(PadKind::isFillLandArray);
         ViaInPadVerdict verdict = fill == 0 ? ViaInPadVerdict.NO_FILL
-                : fill <= policy.getMaxReviewFillPads() && allMarginal ? ViaInPadVerdict.REVIEW
-                : ViaInPadVerdict.FILL;
+                : array ? ViaInPadVerdict.FILL : ViaInPadVerdict.REVIEW;
         return new ViaInPadSummary(result.getGroups().size(), thermal, fill, result.getCount(),
                 result.getExcludedBySpanCount(), result.hasUnknownSpan(), policy,
                 list.subList(0, keep), list.size() - keep, unknownSpan, verdict);
@@ -140,10 +139,10 @@ public final class ViaInPadSummary {
     }
 
     /**
-     * {@link ViaInPadVerdict#NO_FILL} when no pad needs fill; {@link ViaInPadVerdict#REVIEW} when at
-     * most {@link ViaInPadPolicy#getMaxReviewFillPads()} do and every one of them is
-     * {@linkplain ViaInPadPolicy#isMarginal marginal}; {@link ViaInPadVerdict#FILL} otherwise. Every
-     * fill pad is judged, including those past the listing cap.
+     * {@link ViaInPadVerdict#NO_FILL} when every pad with a hole is thermal;
+     * {@link ViaInPadVerdict#FILL} when some kind of non-thermal pad is an
+     * {@linkplain ViaInPadPolicy#isFillLandArray array of small lands}; {@link ViaInPadVerdict#REVIEW}
+     * otherwise. Every pad is judged, including those past the listing cap.
      */
     public ViaInPadVerdict getVerdict() {
         return verdict;
@@ -210,12 +209,14 @@ public final class ViaInPadSummary {
         private final double padToViaAreaRatio;
         private final boolean spanKnown;
         private final boolean marginal;
+        private final boolean fillLandArray;
         private final int padCount;
         private final List<double[]> locations;
 
-        private PadKind(ViaInPadGroup g, boolean spanKnown, boolean marginal, int padCount,
-                        List<double[]> locations) {
+        private PadKind(ViaInPadGroup g, boolean spanKnown, boolean marginal, boolean fillLandArray,
+                        int padCount, List<double[]> locations) {
             this.marginal = marginal;
+            this.fillLandArray = fillLandArray;
             this.top = g.isTop();
             this.bottom = g.isBottom();
             this.pasteFileName = g.getPasteFileName();
@@ -274,9 +275,17 @@ public final class ViaInPadSummary {
             return spanKnown;
         }
 
-        /** Whether these pads only just need fill — see {@link ViaInPadPolicy#isMarginal}. */
+        /** Whether these pads only just miss being thermal — see {@link ViaInPadPolicy#isMarginal}. */
         public boolean isMarginal() {
             return marginal;
+        }
+
+        /**
+         * Whether these pads are an array of small lands with a via in each — what makes the board
+         * {@link ViaInPadVerdict#FILL}; see {@link ViaInPadPolicy#isFillLandArray}.
+         */
+        public boolean isFillLandArray() {
+            return fillLandArray;
         }
 
         /** How many pads are of this kind. */
@@ -301,7 +310,7 @@ public final class ViaInPadSummary {
             String side = top && bottom ? "top+bottom" : top ? "top" : "bottom";
             return String.format(Locale.US, "%dx %s %s pad %.3f mm2, %d hole(s) of %.3f mm, ratio %.1f%s, %s at %s",
                     padCount, side, padShape, padAreaMm2, viaCount, holeDiameterMm, padToViaAreaRatio,
-                    (marginal ? " marginal" : "") + (spanKnown ? "" : " (span unknown)"),
+                    (fillLandArray ? " small-land array" : "") + (marginal ? " marginal" : "") + (spanKnown ? "" : " (span unknown)"),
                     pasteFileName == null ? "unnamed paste" : pasteFileName, at);
         }
     }
@@ -328,7 +337,8 @@ public final class ViaInPadSummary {
 
         PadKind build() {
             return new PadKind(first, spanKnown,
-                    policy.isMarginal(first.getPadAreaMm2(), first.getPadToViaAreaRatio()), count, locations);
+                    policy.isMarginal(first.getPadAreaMm2(), first.getPadToViaAreaRatio()),
+                    policy.isFillLandArray(first.getPadAreaMm2(), count), count, locations);
         }
     }
 }

@@ -468,7 +468,7 @@ public final class BoardSpecification {
 
     /**
      * The three-way via-in-pad answer — {@link ViaInPadVerdict#NO_FILL}, {@link ViaInPadVerdict#REVIEW}
-     * (one or two pads that only just need fill) or {@link ViaInPadVerdict#FILL} — or {@code null}
+     * (a non-thermal pad, but no array of small lands) or {@link ViaInPadVerdict#FILL} — or {@code null}
      * when via-in-pad was not determined. {@link #requiresFilledAndCappedVias()} stays the strict
      * boolean; see {@link ViaInPadSummary#getVerdict()}.
      */
