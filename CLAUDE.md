@@ -126,6 +126,42 @@ color the mask pairs with (white on everything but a white mask, which pairs bla
 caller names a `SilkscreenColor` a later `setSoldermaskColor` re-pairs nothing. Don't collapse this
 back to "mask setter also assigns silk" — call order would then decide the legend color.
 
+## Browser-optimised realistic view
+
+`MultiLayerSVGRenderer.setBrowserOptimized(true)` writes the realistic view the way a browser
+draws cheaply; the picture is the same. It is **opt-in** on the renderer and **on** in
+`GerberViewerServer.renderRealisticSide`, and the PNG methods always rasterise the default output
+(Batik gains nothing from it). The default output is one element per Gerber object under three
+nested luminance masks; a browser pays per element (DOM node, style, paint record) and per mask (an
+offscreen buffer the size of the board, on every repaint). Measured in headless Chrome on ten real
+renders: 100× fewer nodes, load 4–9× cheaper, a zoom step 2–3× cheaper.
+
+- **`PathMerger`** writes a run of same-coloured objects as a few `<path>`s: everything filled in
+  one non-zero path, round strokes in one path per width. One fill path means **one orientation** —
+  shapes counter-clockwise, holes clockwise, or overlapping subpaths cancel — so a mirrored flash
+  and a clockwise region are reversed on the way out. Paths are **bucketed on a grid**: a single
+  path per layer would be culled as one object, and the browser would walk the whole board for
+  every tile. Straight runs are thinned to 1.5 µm (Douglas–Peucker); one Altium legend here is
+  758 000 segments with a median length of 10 µm.
+- **`BoardClip`** is the board edge *and* the drill program as one geometric `clipPath` (still
+  `id="board-outline"`), replacing `mech-mask`. A hole wholly inside the board and touching no other
+  is just one more subpath wound against the material; only edge-straddling holes, overlapping
+  holes and slots are subtracted with `Area`.
+- **The soldermask is painted over, not cut out.** Mask and legend go down whole; the openings are
+  then painted back — laminate, then copper in the finish colour — through a second geometric clip
+  (`sm-top-open`). The finish pass draws only the copper objects whose bounds meet an opening.
+  Painting back needs the openings as *geometry*, so a mask file's clear objects are resolved by
+  `PolarityMaskHelper.inkedPath`.
+- **Clears are geometry where affordable** (`PolarityMaskHelper.renderResolved`): a masked set is
+  cut cell by cell with `Area`, and keeps its mask only above 1.5 MB of path data per cell.
+
+It falls back to the default output — same bytes — for what it cannot say exactly: more than one
+soldermask layer or copper from both sides in one render, `flipY(false)`, polygonised output. A
+clip path must stay a **single `<path>`** or Chrome rasterises it as a mask again. Don't compare the
+two outputs pixel for pixel at low resolution: the default output accumulates antialiasing where a
+file draws a line three times, and shows seams inside a pad EAGLE painted with a 0.1 mm brush; the
+merged path has neither. `BrowserOptimizedRealisticTest` compares block-averaged rasters instead.
+
 ## Id namespacing (two SVGs in one page)
 
 Ids are unique per HTML page, not per `<svg>`, and `render`/`renderInverse` number aperture defs

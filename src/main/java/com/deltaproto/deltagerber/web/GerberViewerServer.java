@@ -1182,7 +1182,9 @@ public class GerberViewerServer {
             boolean hasCopper = sideLayers.stream().anyMatch(l -> l.getLayerType() == copperType);
             if ((!hasOutline && !hasCopper) || sideLayers.size() < 2) return null;
 
-            MultiLayerSVGRenderer renderer = new MultiLayerSVGRenderer();
+            // This SVG is inlined in a page and panned and zoomed there, so it is written the
+            // way a browser draws cheaply; the viewer's hooks are the same either way.
+            MultiLayerSVGRenderer renderer = new MultiLayerSVGRenderer().setBrowserOptimized(true);
             if (soldermask != null) renderer.setSoldermaskColor(soldermask);
             if (silkscreen != null) renderer.setSilkscreenColor(silkscreen);
             return renderer.renderRealistic(sideLayers);

@@ -66,6 +66,18 @@ class PolarityMaskHelper {
         return groups;
     }
 
+    /**
+     * Writes a list of same-polarity objects. The per-object output writes one element each;
+     * the browser-optimised output merges them into a few paths ({@link PathMerger}).
+     */
+    interface Emitter {
+        void emit(StringBuilder svg, List<GraphicsObject> objects, String indent);
+    }
+
+    private static Emitter perObject(SvgOptions options) {
+        return (svg, objects, indent) -> renderObjects(svg, objects, options, indent);
+    }
+
     /** One masked group: the dark objects, and the clear objects whose mask they share. */
     private static final class MaskedSet {
         final List<Integer> runs;
@@ -252,6 +264,12 @@ class PolarityMaskHelper {
      */
     static void generateMaskDefs(StringBuilder svg, List<PolarityGroup> groups,
                                   String maskPrefix, String maskRect, SvgOptions maskOptions) {
+        generateMaskDefs(svg, groups, maskPrefix, maskRect, perObject(maskOptions));
+    }
+
+    /** As above, with the clears of each mask written by {@code clears} (which must ink black). */
+    static void generateMaskDefs(StringBuilder svg, List<PolarityGroup> groups,
+                                  String maskPrefix, String maskRect, Emitter clears) {
         Plan plan = plan(groups);
         // Every mask states its region in user space. Left to the default, the region is the
         // masked group's bounding box in objectBoundingBox units — which excludes stroke width,
@@ -276,12 +294,7 @@ class PolarityMaskHelper {
             }
             svg.append(String.format("  <mask id=\"%s%d\"%s>\n", maskPrefix, maskId++, region));
             svg.append("    ").append(maskRect).append("\n");
-            for (GraphicsObject obj : set.clears) {
-                String objSvg = obj.toSvg(maskOptions);
-                if (objSvg != null && !objSvg.isEmpty()) {
-                    svg.append("    ").append(objSvg).append("\n");
-                }
-            }
+            clears.emit(svg, set.clears, "    ");
             svg.append("  </mask>\n");
         }
     }
@@ -297,16 +310,167 @@ class PolarityMaskHelper {
      */
     static void renderWithMasks(StringBuilder svg, List<PolarityGroup> groups,
                                  String maskPrefix, SvgOptions options) {
+        renderWithMasks(svg, groups, maskPrefix, perObject(options));
+    }
+
+    /** As above, with each list of dark objects written by {@code darks}. */
+    static void renderWithMasks(StringBuilder svg, List<PolarityGroup> groups,
+                                 String maskPrefix, Emitter darks) {
         if (groups.isEmpty()) {
             return;
         }
         Plan plan = plan(groups);
-        renderObjects(svg, plan.bare, options, "  ");
+        if (!plan.bare.isEmpty()) darks.emit(svg, plan.bare, "  ");
         int maskId = 0;
         for (MaskedSet set : plan.sets) {
             svg.append(String.format("  <g mask=\"url(#%s%d)\">\n", maskPrefix, maskId++));
-            renderObjects(svg, set.darks, options, "    ");
+            darks.emit(svg, set.darks, "    ");
             svg.append("  </g>\n");
+        }
+    }
+
+    /**
+     * What the objects ink once every clear has erased what lies under it, as the data of one
+     * non-zero fill path — the same plan as the masks, resolved as geometry. Dark objects no
+     * clear reaches go in as they are; only the few a clear does reach are cut, so the cost of
+     * the boolean is the size of what is actually erased, not of the layer.
+     *
+     * @throws PathMerger.UnsupportedObjectException for an object with no fill geometry
+     */
+    static String inkedPath(List<PolarityGroup> groups) {
+        Plan plan = plan(groups);
+        StringBuilder d = new StringBuilder(PathMerger.fillPath(plan.bare));
+        for (MaskedSet set : plan.sets) {
+            java.awt.geom.Area area = area(PathMerger.fillPath(set.darks));
+            area.subtract(area(PathMerger.fillPath(set.clears)));
+            d.append(PathMerger.shapePath(area, true));
+        }
+        return d.toString();
+    }
+
+    /** Above this much path data a masked set keeps its mask rather than being cut as geometry. */
+    private static final int RESOLVE_LIMIT_CHARS = 1_500_000;
+
+    /**
+     * The browser-optimised form of {@link #renderWithMasks}: everything merged by
+     * {@code darks}, and a set that clears do reach written as the geometry that survives them
+     * — one more fill path — instead of a masked group. A mask costs the browser an offscreen
+     * buffer over the set's extent on every repaint, and a copper pour's extent is the board.
+     *
+     * <p>A set too large to cut in reasonable time (or holding an object with no fill geometry)
+     * keeps its mask, defined into {@code defs} with its clears written by {@code clears}.
+     */
+    static void renderResolved(StringBuilder svg, StringBuilder defs, List<PolarityGroup> groups,
+                               String maskPrefix, String maskRect, Emitter darks, Emitter clears) {
+        if (groups.isEmpty()) {
+            return;
+        }
+        Plan plan = plan(groups);
+        if (!plan.bare.isEmpty()) darks.emit(svg, plan.bare, "  ");
+        List<String> resolved = new ArrayList<>();
+        int maskId = 0;
+        double[] whole = rectBounds(maskRect);
+        for (MaskedSet set : plan.sets) {
+            List<String> cut = cut(set);
+            if (cut != null) {
+                resolved.addAll(cut);
+                continue;
+            }
+            String id = maskPrefix + maskId++;
+            double[] r = !set.unbounded && set.extent.isValid()
+                ? new double[] {set.extent.getMinX() - MASK_REGION_MARGIN, set.extent.getMinY() - MASK_REGION_MARGIN,
+                    set.extent.getWidth() + 2 * MASK_REGION_MARGIN, set.extent.getHeight() + 2 * MASK_REGION_MARGIN}
+                : whole;
+            String region = r == null ? "" : String.format(Locale.US,
+                " maskUnits=\"userSpaceOnUse\" x=\"%.6f\" y=\"%.6f\" width=\"%.6f\" height=\"%.6f\"",
+                r[0], r[1], r[2], r[3]);
+            defs.append(String.format("  <mask id=\"%s\"%s>\n", id, region));
+            defs.append("    ").append(maskRect).append("\n");
+            clears.emit(defs, set.clears, "    ");
+            defs.append("  </mask>\n");
+            svg.append(String.format("  <g mask=\"url(#%s)\">\n", id));
+            darks.emit(svg, set.darks, "    ");
+            svg.append("  </g>\n");
+        }
+        if (!resolved.isEmpty()) {
+            svg.append("  <g fill=\"currentColor\" stroke=\"none\">\n");
+            for (String d : resolved) {
+                svg.append("    <path d=\"").append(d).append("\"/>\n");
+            }
+            svg.append("  </g>\n");
+        }
+    }
+
+    /** Dark objects per path when a masked set is cut as geometry. */
+    private static final int CUT_OBJECTS_PER_CELL = 200;
+
+    /**
+     * A masked set as the geometry its clears leave, or null to keep the mask.
+     *
+     * <p>Cut cell by cell on a grid over the set, each cell's dark objects against the clears
+     * that reach them: subtraction distributes over the union, so the pieces add up to the
+     * whole, each boolean stays small, and the result is several paths the browser can cull
+     * rather than one path the size of the layer.
+     */
+    private static List<String> cut(MaskedSet set) {
+        if (set.unbounded || !set.extent.isValid()) return null;
+        int cells = Math.max(1, Math.min(16,
+            (int) Math.ceil(Math.sqrt(set.darks.size() / (double) CUT_OBJECTS_PER_CELL))));
+        double cw = Math.max(set.extent.getWidth() / cells, 1e-9);
+        double ch = Math.max(set.extent.getHeight() / cells, 1e-9);
+        @SuppressWarnings("unchecked")
+        List<GraphicsObject>[] grid = new List[cells * cells];
+        BoundingBox[] extents = new BoundingBox[cells * cells];
+        for (GraphicsObject dark : set.darks) {
+            BoundingBox b = dark.getBoundingBox();
+            int i = cell((b.getMinY() + b.getMaxY()) / 2, set.extent.getMinY(), ch, cells) * cells
+                + cell((b.getMinX() + b.getMaxX()) / 2, set.extent.getMinX(), cw, cells);
+            if (grid[i] == null) {
+                grid[i] = new ArrayList<>();
+                extents[i] = new BoundingBox();
+            }
+            grid[i].add(dark);
+            extents[i].include(b);
+        }
+        List<String> paths = new ArrayList<>();
+        try {
+            for (int i = 0; i < grid.length; i++) {
+                if (grid[i] == null) continue;
+                BoundingBox e = extents[i];
+                List<GraphicsObject> reaching = new ArrayList<>();
+                for (GraphicsObject clear : set.clears) {
+                    BoundingBox c = clear.getBoundingBox();
+                    if (c == null || !c.isValid() || (c.getMinX() <= e.getMaxX() && e.getMinX() <= c.getMaxX()
+                            && c.getMinY() <= e.getMaxY() && e.getMinY() <= c.getMaxY())) {
+                        reaching.add(clear);
+                    }
+                }
+                String dark = PathMerger.fillPath(grid[i]);
+                if (dark.isEmpty()) continue;
+                if (reaching.isEmpty()) {
+                    paths.add(dark);
+                    continue;
+                }
+                String clear = PathMerger.fillPath(reaching);
+                if (dark.length() + clear.length() > RESOLVE_LIMIT_CHARS) return null;
+                java.awt.geom.Area area = area(dark);
+                area.subtract(area(clear));
+                String d = PathMerger.shapePath(area, true);
+                if (!d.isEmpty()) paths.add(d);
+            }
+        } catch (PathMerger.UnsupportedObjectException e) {
+            return null;
+        }
+        return paths;
+    }
+
+    private static java.awt.geom.Area area(String pathData) {
+        if (pathData.isEmpty()) return new java.awt.geom.Area();
+        try {
+            return new java.awt.geom.Area(org.apache.batik.parser.AWTPathProducer.createShape(
+                new java.io.StringReader(pathData), java.awt.geom.PathIterator.WIND_NON_ZERO));
+        } catch (java.io.IOException e) {
+            throw new PathMerger.UnsupportedObjectException("unreadable path: " + e.getMessage());
         }
     }
 

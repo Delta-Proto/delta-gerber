@@ -66,6 +66,7 @@ public class MultiLayerSVGRenderer {
     private boolean boardPieceSelection = true;
     // Prepended to every id the renderer emits and every reference to one; "" = none.
     private String idPrefix = "";
+    private boolean browserOptimized = false;
 
     // Soldermask + silkscreen colors for renderRealistic, held per side so a board masked
     // green on top and black underneath renders as one. Default to the realistic dark green
@@ -241,6 +242,47 @@ public class MultiLayerSVGRenderer {
      * nothing is dropped ({@link BoardOutline#isSelectedBySizeOnly()}). Off gives the outline as
      * resolved, every piece included.
      */
+    /**
+     * Have {@link #renderRealistic} (and {@link #renderRealisticSide}) write the realistic view
+     * the way a browser draws it cheaply. Off by default; the image is the same either way.
+     *
+     * <p>The default output is one element per Gerber object under three nested luminance
+     * masks — drill holes, soldermask, copper finish. A browser pays for every element (a DOM
+     * node, a style, a paint record) and for every mask (an offscreen buffer the size of the
+     * board, re-rendered on each repaint), which is what makes a large board sluggish to load
+     * and to zoom. The optimised output has neither:
+     * <ul>
+     *   <li>each layer is a few merged {@code <path>} elements, bucketed on a grid so the
+     *       browser can still cull what is off screen ({@link PathMerger});</li>
+     *   <li>the board edge and the drill program are one geometric {@code clipPath}
+     *       ({@link BoardClip});</li>
+     *   <li>the soldermask is not cut out with a mask but painted over: mask and legend go
+     *       down whole, and the openings are then painted back in — bare laminate, then the
+     *       copper in its finish colour — through a second geometric clip;</li>
+     *   <li>the finish pass draws only the copper that reaches an opening, not the layer;</li>
+     *   <li>clear-polarity objects are resolved as geometry rather than masked, where the
+     *       set they erase is small enough to cut.</li>
+     * </ul>
+     * The viewer hooks are unchanged: {@code .pcb-soldermask} is still one rect to recolour,
+     * {@code .pcb-silkscreen} one group, {@code .pcb-paste} / {@code .pcb-stencil} the hidden
+     * paste groups, and {@link #setIdPrefix} applies as before. Element ids and structure
+     * otherwise differ from the default output, so do not post-process one as the other.
+     *
+     * <p>A set the optimised structure cannot express exactly falls back to the default output
+     * for that render: more than one soldermask layer or copper from both sides in one render
+     * (use {@link #renderRealisticSide}), or a renderer set to {@code flipY(false)} or
+     * polygonised output. The PNG methods always
+     * rasterise the default output.
+     */
+    public MultiLayerSVGRenderer setBrowserOptimized(boolean enabled) {
+        this.browserOptimized = enabled;
+        return this;
+    }
+
+    public boolean isBrowserOptimized() {
+        return browserOptimized;
+    }
+
     public MultiLayerSVGRenderer setBoardPieceSelection(boolean enabled) {
         this.boardPieceSelection = enabled;
         return this;
@@ -1050,6 +1092,15 @@ public class MultiLayerSVGRenderer {
             "fill-rule=\"nonzero\">\n",
             minX, minY, width, height));
 
+        if (browserOptimized) {
+            String optimized = renderRealisticOptimized(svg.toString(), outline, outlineLayer,
+                copperLayers, soldermaskLayers, silkscreenLayers, pasteLayers, drillLayers,
+                globalBounds, minX, minY, width, height);
+            if (optimized != null) {
+                return namespaceIds(optimized);
+            }
+        }
+
         svg.append("<defs>\n");
 
         // Board outline path for the clipPath and the soldermask mask base — resolved by the
@@ -1390,6 +1441,276 @@ public class MultiLayerSVGRenderer {
         svg.append("</svg>");
 
         return namespaceIds(svg.toString());
+    }
+
+    /**
+     * The realistic view as {@link #setBrowserOptimized} describes it, or null when this set
+     * cannot be expressed that way and the default output must be used.
+     */
+    private String renderRealisticOptimized(String header, BoardOutline outline, Layer outlineLayer,
+            List<Layer> copperLayers, List<Layer> soldermaskLayers, List<Layer> silkscreenLayers,
+            List<Layer> pasteLayers, List<Layer> drillLayers, BoundingBox globalBounds,
+            double minX, double minY, double width, double height) {
+        if (!flipY || svgOptions.isPolygonize() || soldermaskLayers.size() > 1) {
+            return null;
+        }
+        Layer maskLayer = soldermaskLayers.isEmpty() ? null : soldermaskLayers.get(0);
+        boolean isTop = maskLayer != null && maskLayer.getLayerType() == LayerType.SOLDERMASK_TOP;
+        if (maskLayer != null) {
+            // Copper from the other side would be finished through this side's openings.
+            for (Layer copper : copperLayers) {
+                if ((copper.getLayerType() == LayerType.COPPER_TOP) != isTop) return null;
+            }
+        }
+        boolean hasOutlinePath = !outline.isEmpty();
+        if (hasOutlinePath && !"nonzero".equals(outline.getFillRule())) {
+            return null;
+        }
+        Shape board = hasOutlinePath ? outline.toShape()
+            : new java.awt.geom.Rectangle2D.Double(minX - 1, minY - 1, width + 2, height + 2);
+        if (board == null) {
+            return null;
+        }
+
+        String fullRectAttrs = String.format(Locale.US,
+            "x=\"%.6f\" y=\"%.6f\" width=\"%.6f\" height=\"%.6f\"",
+            minX - 1, minY - 1, width + 2, height + 2);
+        String maskRect = PolarityMaskHelper.createMaskRect(minX, minY, width, height, 1);
+
+        // Same layer numbering as the default output: copper, mask, legend, paste.
+        Map<Layer, Integer> index = new LinkedHashMap<>();
+        for (Layer layer : copperLayers) if (layer.isGerber()) index.put(layer, index.size());
+        for (Layer layer : soldermaskLayers) if (layer.isGerber()) index.put(layer, index.size());
+        for (Layer layer : silkscreenLayers) if (layer.isGerber()) index.put(layer, index.size());
+        for (Layer layer : pasteLayers) if (layer.isGerber()) index.put(layer, index.size());
+
+        StringBuilder defs = new StringBuilder();
+        StringBuilder body = new StringBuilder();
+        try {
+            // The board, holes included, as one geometric clip.
+            boolean hasDrills = !drillLayers.isEmpty();
+            boolean clipped = hasOutlinePath || hasDrills;
+            if (clipped) {
+                String clip = hasDrills
+                    ? BoardClip.path(board, hasOutlinePath ? outline.getSvgPath() : null, drillLayers)
+                    : outline.getSvgPath();
+                defs.append("  <clipPath id=\"board-outline\">\n    <path d=\"").append(clip)
+                    .append("\" clip-rule=\"nonzero\"/>\n  </clipPath>\n");
+            }
+
+            // The mask openings as one fill path: what the laminate and the finish show through.
+            String openings = maskLayer == null ? "" : PolarityMaskHelper.inkedPath(
+                PolarityMaskHelper.groupByPolarity(maskLayer.getGerberDoc().getObjects()));
+            String openingsId = isTop ? "sm-top-open" : "sm-bottom-open";
+            if (!openings.isEmpty()) {
+                defs.append("  <clipPath id=\"").append(openingsId).append("\">\n    <path d=\"")
+                    .append(openings).append("\" clip-rule=\"nonzero\"/>\n  </clipPath>\n");
+            }
+
+            body.append(clipped ? "  <g clip-path=\"url(#board-outline)\">\n" : "  <g>\n");
+            body.append(String.format("    <rect %s fill=\"%s\"/>\n", fullRectAttrs, FR4_COLOR));
+            for (Layer layer : copperLayers) {
+                if (!layer.isGerber()) continue;
+                body.append(String.format("    <g color=\"%s\">\n", COPPER_COLOR));
+                emitMerged(body, defs, layer, layer.getGerberDoc().getObjects(), index.get(layer),
+                    "L" + index.get(layer) + "_cm", maskRect);
+                body.append("    </g>\n");
+            }
+            if (maskLayer != null) {
+                SideColors colors = isTop ? topColors : bottomColors;
+                String smColor = colors.mask();
+                String ssColor = colors.silkscreen();
+                if (smColor != null) {
+                    body.append(String.format(Locale.US,
+                        "    <rect class=\"pcb-soldermask\" %s fill=\"%s\" opacity=\"%.2f\"/>\n",
+                        fullRectAttrs, smColor, SOLDERMASK_DEFAULT_OPACITY));
+                }
+                if (ssColor != null) {
+                    for (Layer ssLayer : silkscreenLayers) {
+                        if (!ssLayer.isGerber()) continue;
+                        if ((ssLayer.getLayerType() == LayerType.SILKSCREEN_TOP) != isTop) continue;
+                        body.append(String.format(
+                            "    <g class=\"pcb-silkscreen\" fill=\"%s\" color=\"%s\" stroke=\"none\" stroke-width=\"0\">\n",
+                            ssColor, ssColor));
+                        emitMerged(body, defs, ssLayer, ssLayer.getGerberDoc().getObjects(),
+                            index.get(ssLayer), "L" + index.get(ssLayer) + "_cm", maskRect);
+                        body.append("    </g>\n");
+                    }
+                }
+                if (!openings.isEmpty()) {
+                    // Where the mask is open: no mask, no legend — laminate, and copper finished.
+                    body.append("    <g clip-path=\"url(#").append(openingsId).append(")\">\n");
+                    body.append(String.format("      <rect %s fill=\"%s\"/>\n", fullRectAttrs, FR4_COLOR));
+                    for (Layer layer : copperLayers) {
+                        if (!layer.isGerber()) continue;
+                        body.append(String.format("      <g color=\"%s\">\n", COPPER_FINISH_COLOR));
+                        emitMerged(body, defs, layer,
+                            reachingOpenings(layer.getGerberDoc().getObjects(), maskLayer.getGerberDoc().getObjects()),
+                            index.get(layer), "L" + index.get(layer) + "_fm", maskRect);
+                        body.append("      </g>\n");
+                    }
+                    body.append("    </g>\n");
+                }
+            }
+            body.append("  </g>\n");
+
+            // Paste and stencil, hidden, as in the default output.
+            boolean anyPaste = false;
+            for (Layer layer : pasteLayers) {
+                if (!layer.isGerber()) continue;
+                anyPaste = true;
+                StringBuilder art = new StringBuilder();
+                emitMerged(art, defs, layer, layer.getGerberDoc().getObjects(), index.get(layer),
+                    "L" + index.get(layer) + "_cm", maskRect);
+                defs.append(String.format("  <g id=\"L%d_paste\">\n", index.get(layer)))
+                    .append(art).append("  </g>\n");
+            }
+            if (anyPaste) {
+                String stencilRectAttrs = stencilRectAttrs(outlineLayer, globalBounds);
+                defs.append(String.format("  <mask id=\"stencil-mask\" maskUnits=\"userSpaceOnUse\" %s>\n",
+                    stencilRectAttrs));
+                defs.append(String.format("    <rect %s fill=\"white\"/>\n", stencilRectAttrs));
+                body.append(String.format(
+                    "  <g class=\"pcb-paste\" display=\"none\" fill=\"currentColor\" color=\"%s\" " +
+                    "stroke=\"none\" stroke-width=\"0\">\n", PASTE_COLOR));
+                for (Layer layer : pasteLayers) {
+                    if (!layer.isGerber()) continue;
+                    defs.append(String.format("    <use href=\"#L%d_paste\" color=\"black\"/>\n", index.get(layer)));
+                    body.append(String.format("    <use href=\"#L%d_paste\"/>\n", index.get(layer)));
+                }
+                defs.append("  </mask>\n");
+                body.append("  </g>\n");
+                body.append(String.format(
+                    "  <g class=\"pcb-stencil\" display=\"none\">\n" +
+                    "    <rect %s fill=\"%s\" mask=\"url(#stencil-mask)\"/>\n" +
+                    "  </g>\n", stencilRectAttrs, STENCIL_COLOR));
+            }
+        } catch (PathMerger.UnsupportedObjectException e) {
+            return null;
+        }
+
+        StringBuilder svg = new StringBuilder(header.length() + defs.length() + body.length() + 256);
+        svg.append(header);
+        svg.append("<defs>\n").append(defs).append("</defs>\n");
+        svg.append(String.format(Locale.US,
+            "<g id=\"viewport\" transform=\"translate(0, %.6f) scale(1,-1)\" stroke-width=\"0\">\n",
+            minY + height + minY));
+        svg.append(body);
+        svg.append("</g>\n</svg>");
+        return svg.toString();
+    }
+
+    /**
+     * Artwork as merged paths, in {@code currentColor}: {@code objects} are {@code layer}'s, in
+     * file order. Clears are resolved as geometry where that is affordable; a set that keeps
+     * its mask defines it (and, only if some object had to be written per-object, the layer's
+     * aperture definitions) in {@code defs}.
+     */
+    private void emitMerged(StringBuilder out, StringBuilder defs, Layer layer,
+                            List<GraphicsObject> objects, int index, String maskPrefix, String maskRect) {
+        String apPrefix = "L" + index + "_ap";
+        SvgOptions perObject = svgOptions.copy().setApertureIdPrefix(apPrefix)
+            .setDarkColor("currentColor").setClearColor("currentColor").setFlipY(flipY);
+        boolean[] usedDefs = {false};
+        PolarityMaskHelper.renderResolved(out, defs, PolarityMaskHelper.groupByPolarity(objects),
+            maskPrefix, maskRect,
+            (sb, list, indent) ->
+                usedDefs[0] |= PathMerger.write(sb, list, indent + "    ", o -> o.toSvg(perObject)),
+            (sb, list, indent) -> {
+                sb.append(indent).append("<g color=\"black\">\n");
+                usedDefs[0] |= PathMerger.write(sb, list, indent + "  ", o -> o.toSvg(perObject));
+                sb.append(indent).append("</g>\n");
+            });
+        String marker = "<!--ap" + index + "-->";
+        if (usedDefs[0] && defs.indexOf(marker) < 0) {
+            defs.append("  ").append(marker).append("\n");
+            for (Aperture aperture : layer.getGerberDoc().getApertures().values()) {
+                defs.append("  ").append(aperture.toSvgDef(apPrefix + aperture.getDCode(), perObject)).append("\n");
+            }
+        }
+    }
+
+    /**
+     * The objects of a copper layer that can show through the mask openings: those whose
+     * bounds meet an opening's. The finish pass draws only these — a trace that never reaches
+     * a pad is never gold. Clears stay in, in order, so what they erase stays erased.
+     */
+    private static List<GraphicsObject> reachingOpenings(List<GraphicsObject> copper,
+                                                         List<GraphicsObject> openings) {
+        BoundingBox extent = new BoundingBox();
+        List<BoundingBox> boxes = new ArrayList<>();
+        for (GraphicsObject o : openings) {
+            if (o.getPolarity() != Polarity.DARK) continue;
+            BoundingBox b = o.getBoundingBox();
+            if (b == null || !b.isValid()) return copper;
+            boxes.add(b);
+            extent.include(b);
+        }
+        if (boxes.isEmpty() || extent.getWidth() <= 0 || extent.getHeight() <= 0) {
+            return boxes.isEmpty() ? new ArrayList<>() : copper;
+        }
+        int cells = Math.max(1, Math.min(128, (int) Math.sqrt(boxes.size())));
+        double cw = extent.getWidth() / cells, ch = extent.getHeight() / cells;
+        @SuppressWarnings("unchecked")
+        List<BoundingBox>[] grid = new List[cells * cells];
+        for (BoundingBox b : boxes) {
+            int x0 = gridCell(b.getMinX(), extent.getMinX(), cw, cells), x1 = gridCell(b.getMaxX(), extent.getMinX(), cw, cells);
+            int y0 = gridCell(b.getMinY(), extent.getMinY(), ch, cells), y1 = gridCell(b.getMaxY(), extent.getMinY(), ch, cells);
+            for (int y = y0; y <= y1; y++) {
+                for (int x = x0; x <= x1; x++) {
+                    if (grid[y * cells + x] == null) grid[y * cells + x] = new ArrayList<>();
+                    grid[y * cells + x].add(b);
+                }
+            }
+        }
+        List<GraphicsObject> out = new ArrayList<>();
+        for (GraphicsObject o : copper) {
+            BoundingBox b = o.getBoundingBox();
+            if (b == null || !b.isValid()) {
+                out.add(o);
+                continue;
+            }
+            if (b.getMaxX() < extent.getMinX() || b.getMinX() > extent.getMaxX()
+                    || b.getMaxY() < extent.getMinY() || b.getMinY() > extent.getMaxY()) {
+                continue;
+            }
+            int x0 = gridCell(b.getMinX(), extent.getMinX(), cw, cells), x1 = gridCell(b.getMaxX(), extent.getMinX(), cw, cells);
+            int y0 = gridCell(b.getMinY(), extent.getMinY(), ch, cells), y1 = gridCell(b.getMaxY(), extent.getMinY(), ch, cells);
+            boolean hit = false;
+            for (int y = y0; y <= y1 && !hit; y++) {
+                for (int x = x0; x <= x1 && !hit; x++) {
+                    List<BoundingBox> cell = grid[y * cells + x];
+                    if (cell == null) continue;
+                    for (BoundingBox c : cell) {
+                        if (c.getMinX() <= b.getMaxX() && b.getMinX() <= c.getMaxX()
+                                && c.getMinY() <= b.getMaxY() && b.getMinY() <= c.getMaxY()) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hit) out.add(o);
+        }
+        return out;
+    }
+
+    private static int gridCell(double v, double origin, double size, int cells) {
+        return Math.max(0, Math.min(cells - 1, (int) ((v - origin) / size)));
+    }
+
+    /** The stencil foil: a square {@link #STENCIL_MARGIN_MM} beyond the board on every side. */
+    private static String stencilRectAttrs(Layer outlineLayer, BoundingBox globalBounds) {
+        BoundingBox boardBounds = (outlineLayer != null && outlineLayer.isGerber()
+                && outlineLayer.getBoundingBox().isValid())
+            ? outlineLayer.getBoundingBox() : globalBounds;
+        double stencilSide = Math.max(boardBounds.getWidth(), boardBounds.getHeight())
+            + 2 * STENCIL_MARGIN_MM;
+        return String.format(Locale.US,
+            "x=\"%.6f\" y=\"%.6f\" width=\"%.6f\" height=\"%.6f\"",
+            boardBounds.getMinX() + boardBounds.getWidth() / 2 - stencilSide / 2,
+            boardBounds.getMinY() + boardBounds.getHeight() / 2 - stencilSide / 2,
+            stencilSide, stencilSide);
     }
 
     /**
@@ -2188,12 +2509,16 @@ public class MultiLayerSVGRenderer {
         this.margin = computeThumbnailMargin(layers);
         // Frame the raster to the board outline, not the union of all layers.
         this.preferOutlineBoundsForViewBox = true;
+        // Rasterised here by Batik, which gains nothing from the browser-optimised structure.
+        boolean prevOptimized = this.browserOptimized;
+        this.browserOptimized = false;
         String svg;
         try {
             svg = renderRealisticSide(layers, side, mirrorBottom);
         } finally {
             this.margin = prevMargin;
             this.preferOutlineBoundsForViewBox = prevPreferOutline;
+            this.browserOptimized = prevOptimized;
         }
         if (svg == null) return null;
 
