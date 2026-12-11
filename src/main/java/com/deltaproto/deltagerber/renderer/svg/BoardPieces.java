@@ -28,6 +28,13 @@ import java.util.List;
  * hole travels with its island. An edge derived from the copper is held to less: a board without a
  * pour derives as fragments, so there only an island with no flash at all is dropped.
  *
+ * <p>A piece is not always one island. Java2D's {@code Area} is free to hand one connected region
+ * back as several subpaths that meet along a seam, and for a board with large cut-outs it does: a
+ * 346 x 500 mm backplane arrived as six bands, the four beside its central window held few pads
+ * next to the connector fields above and below, and were dropped as tables — a strip cut out of
+ * the board from edge to edge. Islands that share a stretch of boundary are therefore one
+ * <em>piece</em>, scored, counted and kept together.
+ *
  * <p>Without a flash in any island there is nothing to tell them apart; picking the biggest would
  * be a guess, so nothing is dropped and the guess is only reported.
  */
@@ -71,8 +78,14 @@ final class BoardPieces {
 
     /** One closed subpath: its curves as drawn, and a flattened copy to measure. */
     private record Ring(Path2D.Double path, Path2D.Double flat, double area, Rectangle2D box,
-                        List<double[]> probes) {
+                        List<double[]> probes, List<double[]> points) {
     }
+
+    /** Two boundary edges closer than this (mm) lie on the same line. */
+    private static final double SEAM_TOLERANCE_MM = 1e-4;
+
+    /** Shortest stretch (mm) two islands must share to be one piece; a touching corner is not one. */
+    private static final double SEAM_MIN_LENGTH_MM = 0.01;
 
     /**
      * {@code outline} restricted to the board's pieces, carrying what was found. Returns it with
@@ -113,14 +126,32 @@ final class BoardPieces {
                 largest = Math.max(largest, rings.get(i).area());
             }
         }
+
+        // Islands that share a seam are one piece: piece[i] is the island that stands for it.
+        int[] piece = new int[n];
+        for (int i = 0; i < n; i++) piece[i] = i;
+        for (int a = 0; a < islands.size(); a++) {
+            for (int b = a + 1; b < islands.size(); b++) {
+                int i = islands.get(a), j = islands.get(b);
+                if (find(piece, i) != find(piece, j) && sharesSeam(rings.get(i), rings.get(j))) {
+                    piece[find(piece, j)] = find(piece, i);
+                }
+            }
+        }
+        double[] pieceArea = new double[n];
+        largest = 0;
+        for (int i : islands) {
+            int p = find(piece, i);
+            pieceArea[p] += rings.get(i).area();
+            largest = Math.max(largest, pieceArea[p]);
+        }
         int counted = 0;
         for (int i : islands) {
-            if (rings.get(i).area() >= MIN_ISLAND_AREA_FRACTION * largest) counted++;
+            if (find(piece, i) == i && pieceArea[i] >= MIN_ISLAND_AREA_FRACTION * largest) counted++;
         }
 
-        // Score: flash centres inside the island and outside its holes.
-        int[] score = new int[n];
-        int best = 0;
+        // Score: flash centres inside the island and outside its holes, pooled over the piece.
+        int[] islandScore = new int[n];
         for (int i : islands) {
             Ring outer = rings.get(i);
             for (double[] p : flashes) {
@@ -131,9 +162,15 @@ final class BoardPieces {
                             && rings.get(h).box().contains(p[0], p[1])
                             && rings.get(h).flat().contains(p[0], p[1]);
                 }
-                if (!inHole) score[i]++;
+                if (!inHole) islandScore[i]++;
             }
-            best = Math.max(best, score[i]);
+        }
+        int[] score = new int[n];
+        int best = 0;
+        for (int i : islands) {
+            int p = find(piece, i);
+            score[p] += islandScore[i];
+            best = Math.max(best, score[p]);
         }
 
         if (best == 0) {
@@ -149,9 +186,10 @@ final class BoardPieces {
         boolean[] keep = new boolean[n];
         int kept = 0;
         for (int i : islands) {
-            if (score[i] >= bar) {
+            int p = find(piece, i);
+            if (score[p] >= bar) {
                 keep[i] = true;
-                if (rings.get(i).area() >= MIN_ISLAND_AREA_FRACTION * largest) kept++;
+                if (p == i && pieceArea[p] >= MIN_ISLAND_AREA_FRACTION * largest) kept++;
             }
         }
         boolean dropped = false;
@@ -215,9 +253,67 @@ final class BoardPieces {
             List<double[]> probes = new ArrayList<>();
             int step = Math.max(1, pts.size() / 7);
             for (int i = 0; i < pts.size() && probes.size() < 7; i += step) probes.add(pts.get(i));
-            rings.add(new Ring(p, flat, area, flat.getBounds2D(), probes));
+            rings.add(new Ring(p, flat, area, flat.getBounds2D(), probes, pts));
         }
         return rings;
+    }
+
+    private static int find(int[] piece, int i) {
+        while (piece[i] != i) i = piece[i] = piece[piece[i]];
+        return i;
+    }
+
+    /**
+     * Whether two islands meet along a stretch of boundary — the seam {@code Area} leaves when it
+     * hands one region back in parts. The two sides run through the same points but need not be
+     * cut into the same edges, so what is looked for is a pair of straight edges on one line that
+     * overlap; curves are never a seam, and two islands that only touch at a corner share nothing.
+     */
+    private static boolean sharesSeam(Ring a, Ring b) {
+        double tol = SEAM_TOLERANCE_MM;
+        double minX = Math.max(a.box().getMinX(), b.box().getMinX()) - tol;
+        double maxX = Math.min(a.box().getMaxX(), b.box().getMaxX()) + tol;
+        double minY = Math.max(a.box().getMinY(), b.box().getMinY()) - tol;
+        double maxY = Math.min(a.box().getMaxY(), b.box().getMaxY()) + tol;
+        if (minX > maxX || minY > maxY) return false;
+        List<double[]> ea = edgesWithin(a, minX, minY, maxX, maxY);
+        if (ea.isEmpty()) return false;
+        List<double[]> eb = edgesWithin(b, minX, minY, maxX, maxY);
+        for (double[] e : ea) {
+            double dx = e[2] - e[0], dy = e[3] - e[1];
+            double len = Math.hypot(dx, dy);
+            if (len < SEAM_MIN_LENGTH_MM) continue;
+            dx /= len;
+            dy /= len;
+            for (double[] f : eb) {
+                // Both ends of f on e's line, then the overlap of the two along it.
+                if (Math.abs((f[0] - e[0]) * dy - (f[1] - e[1]) * dx) > tol
+                        || Math.abs((f[2] - e[0]) * dy - (f[3] - e[1]) * dx) > tol) {
+                    continue;
+                }
+                double t0 = (f[0] - e[0]) * dx + (f[1] - e[1]) * dy;
+                double t1 = (f[2] - e[0]) * dx + (f[3] - e[1]) * dy;
+                double overlap = Math.min(len, Math.max(t0, t1)) - Math.max(0, Math.min(t0, t1));
+                if (overlap >= SEAM_MIN_LENGTH_MM) return true;
+            }
+        }
+        return false;
+    }
+
+    /** The ring's edges, as {@code [x0, y0, x1, y1]}, that reach into the given box. */
+    private static List<double[]> edgesWithin(Ring ring, double minX, double minY,
+                                              double maxX, double maxY) {
+        List<double[]> out = new ArrayList<>();
+        List<double[]> pts = ring.points();
+        for (int i = 0; i < pts.size(); i++) {
+            double[] p = pts.get(i), q = pts.get((i + 1) % pts.size());
+            if (Math.min(p[0], q[0]) > maxX || Math.max(p[0], q[0]) < minX
+                    || Math.min(p[1], q[1]) > maxY || Math.max(p[1], q[1]) < minY) {
+                continue;
+            }
+            out.add(new double[]{p[0], p[1], q[0], q[1]});
+        }
+        return out;
     }
 
     /**

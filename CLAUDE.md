@@ -310,6 +310,16 @@ nothing is dropped and `BoardOutline.isSelectedBySizeOnly()` says so; `getIsland
 `MultiLayerSVGRenderer.setBoardPieceSelection(false)` gives the outline as resolved. When pieces were
 dropped the raster thumbnail frames to what is left, so the PNG's mm rectangle is the board's.
 
+**A piece is not an island.** Java2D's `Area` hands one connected region back as several subpaths
+meeting along a seam (the same thing `StepExporter.weldSeams` undoes), and a board with large
+cut-outs arrives as horizontal bands. Scored one by one, the bands beside a 346 x 500 mm backplane's
+central window held few pads next to the connector fields above and below and were dropped as
+tables — a strip of board missing from edge to edge, and only when copper was present, since
+without flashes nothing is dropped. So islands that share a stretch of straight boundary
+(`BoardPieces.sharesSeam`; a touching corner is not one) are unioned into one piece, and score, area,
+`getIslandCount()` and the keep/drop decision are all per piece. The path itself is left as `Area`
+wrote it. `BoardPieceSeamTest` pins it on a hand-written banded path and on the real set.
+
 **A nested loop full of copper is not a cut-out.** Nothing is routed over a hole, so copper inside a
 loop means it is a second outline of a board that is already there — the individual board keep-outs
 an Altium panel draws inside the panel edge, or the same profile repeated on another mechanical
