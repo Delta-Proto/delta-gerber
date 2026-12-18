@@ -45,6 +45,7 @@ public final class AnalyzedLayer {
     private final Boolean hasGeometry;
     private final FormatSpec formatSpec;
     private final List<String> warnings;
+    private final Integer stackPosition;
 
     private AnalyzedLayer(Builder builder) {
         this.fileName = builder.fileName;
@@ -65,10 +66,39 @@ public final class AnalyzedLayer {
         this.hasGeometry = builder.hasGeometry;
         this.formatSpec = builder.formatSpec;
         this.warnings = List.copyOf(builder.warnings);
+        this.stackPosition = builder.stackPosition;
+    }
+
+    private AnalyzedLayer(AnalyzedLayer other, Integer stackPosition) {
+        this.fileName = other.fileName;
+        this.classification = other.classification;
+        this.bounds = other.bounds;
+        this.minTrackWidthUm = other.minTrackWidthUm;
+        this.minDrillDiameterMm = other.minDrillDiameterMm;
+        this.minSlotWidthMm = other.minSlotWidthMm;
+        this.minClearanceMm = other.minClearanceMm;
+        this.minConductorWidthUm = other.minConductorWidthUm;
+        this.clearance = other.clearance;
+        this.conductorWidth = other.conductorWidth;
+        this.floatingCopper = other.floatingCopper;
+        this.edgeClearance = other.edgeClearance;
+        this.minEdgeClearanceMm = other.minEdgeClearanceMm;
+        this.drillClearance = other.drillClearance;
+        this.minDrillClearanceMm = other.minDrillClearanceMm;
+        this.hasGeometry = other.hasGeometry;
+        this.formatSpec = other.formatSpec;
+        this.warnings = other.warnings;
+        this.stackPosition = stackPosition;
     }
 
     public static Builder builder(String fileName) {
         return new Builder(fileName);
+    }
+
+    /** This layer with the {@linkplain #getStackPosition() stack position} its file states. */
+    AnalyzedLayer withStackPosition(Integer stackPosition) {
+        return java.util.Objects.equals(this.stackPosition, stackPosition)
+                ? this : new AnalyzedLayer(this, stackPosition);
     }
 
     public String getFileName() {
@@ -97,6 +127,17 @@ public final class AnalyzedLayer {
      */
     public Integer getLayerNumber() {
         return classification == null ? null : classification.number();
+    }
+
+    /**
+     * The position in the copper stack this copper file states about itself, 1 being the top
+     * copper — Gerber X2's {@code Copper,L<p>} or Altium's {@code Layer_Physical_Order}; null when
+     * the file states none or was not read. Unlike {@link #getLayerNumber()} it is absolute, never
+     * taken from the file's name, and stated for outer copper too. See
+     * {@link com.deltaproto.deltagerber.classify.LayerClassifier#parseStackPosition}.
+     */
+    public Integer getStackPosition() {
+        return stackPosition;
     }
 
     /**
@@ -248,9 +289,16 @@ public final class AnalyzedLayer {
         private Boolean hasGeometry;
         private FormatSpec formatSpec;
         private List<String> warnings = List.of();
+        private Integer stackPosition;
 
         private Builder(String fileName) {
             this.fileName = fileName;
+        }
+
+        /** See {@link AnalyzedLayer#getStackPosition()}. */
+        public Builder stackPosition(Integer stackPosition) {
+            this.stackPosition = stackPosition;
+            return this;
         }
 
         public Builder classification(LayerClassification classification) {

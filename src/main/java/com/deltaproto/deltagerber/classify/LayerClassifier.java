@@ -257,6 +257,34 @@ public final class LayerClassifier {
         "G04\\s+Layer_Physical_Order=(\\d+)\\s*\\*");
 
     /**
+     * The position in the copper stack a copper file states about itself, 1 being the top copper:
+     * Gerber X2's {@code .FileFunction,Copper,L<p>,…}, else Altium's {@code Layer_Physical_Order}.
+     *
+     * <p>Unlike the number of a {@link LayerClassification}, this is never read from the file's
+     * name and is stated for outer copper too — the bottom copper's position is the board's layer
+     * count. Two copper files of one upload that state the same position are two copies of one
+     * layer, which is what {@link com.deltaproto.deltagerber.spec.DuplicateSets} uses it for.
+     *
+     * @return the position, or null when the file does not state one
+     */
+    public static Integer parseStackPosition(String fileContent) {
+        if (fileContent == null || fileContent.isEmpty()) {
+            return null;
+        }
+        Matcher function = FILE_FUNCTION.matcher(fileContent);
+        while (function.find()) {
+            String[] parts = function.group(1).split(",");
+            if (parts.length >= 2 && parts[0].trim().equalsIgnoreCase("Copper")) {
+                Matcher index = COPPER_LAYER_INDEX.matcher(parts[1].trim());
+                if (index.find()) {
+                    return Integer.valueOf(index.group(1));
+                }
+            }
+        }
+        return parseLayerPhysicalOrder(fileContent);
+    }
+
+    /**
      * Formats that are never artwork, and whose extension must therefore not be stripped when
      * retrying the filename tables. Sets ship rendered previews next to the layers they depict —
      * strip the extension off {@code board-B_Cu.gbr.svg} and the preview becomes a copper layer,

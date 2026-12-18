@@ -141,10 +141,28 @@ public class PcbAnalyzer {
         }
         normalizeDerivedInnerCopper(files, classifications);
 
+        // An upload can hold the board twice — two export folders zipped together, say. The second
+        // copy is still classified and measured file by file, but it takes no part in anything
+        // resolved across the set: the outline, the planes' extent, the DFM correlations. Two
+        // copies of one pad are not two pads, and two exports need not share an origin.
+        // What each copper file says of its own place in the stack settles it where names cannot.
+        List<Integer> positions = new ArrayList<>(files.size());
+        for (int i = 0; i < files.size(); i++) {
+            LayerClassification c = classifications.get(i);
+            positions.add(c != null && c.function().isCopper()
+                    ? LayerClassifier.parseStackPosition(files.get(i).getContent()) : null);
+        }
+        DuplicateSets sets = DuplicateSets.detect(
+                files.stream().map(PcbFile::getFileName).toList(), classifications, positions);
+        boolean[] superseded = new boolean[files.size()];
+        for (int i = 0; i < superseded.length; i++) {
+            superseded[i] = sets.isSuperseded(i);
+        }
+
         // The outline governs the rest: it is the board size, it decides which copper features are
         // tracks, and it decides whether any other layer's extent matters. So it is resolved
         // across the whole set before any single layer is measured.
-        List<GerberDocument> outlineDocs = outlineDocuments(files, classifications);  // may reclassify
+        List<GerberDocument> outlineDocs = outlineDocuments(files, classifications, superseded);  // may reclassify
         BoundingBox outline = outlineBounds(outlineDocs);
         boolean usableOutline = outline != null && outline.getWidth() > 0 && outline.getHeight() > 0;
         BoardProfile profile = usableOutline ? BoardProfile.of(spanningOutlines(outlineDocs, outline)) : null;
@@ -153,8 +171,11 @@ public class PcbAnalyzer {
         // what they need is collected across the whole set as it is parsed — the paste's pads, the
         // copper's pads and the drill's holes — and correlated once at the end. It is only worth
         // parsing the paste for this when the set actually has a drill to test against.
-        boolean setHasDrill = classifications.stream()
-                .anyMatch(c -> c != null && c.function().isDrill());
+        boolean setHasDrill = false;
+        for (int i = 0; i < files.size(); i++) {
+            LayerClassification c = classifications.get(i);
+            setHasDrill |= !superseded[i] && c != null && c.function().isDrill();
+        }
         DfmCollector dfm = new DfmCollector(profile, setHasDrill, floatingInClearance);
 
         // A negative copper image — an Altium plane — is the board minus what it draws, and the
@@ -165,7 +186,7 @@ public class PcbAnalyzer {
         boolean anyNegative = false;
         for (int i = 0; i < files.size(); i++) {
             LayerClassification c = classifications.get(i);
-            negative[i] = c != null && c.function().isCopper()
+            negative[i] = !superseded[i] && c != null && c.function().isCopper()
                     && NegativeImage.headerDeclaresNegative(files.get(i).getContent());
             anyNegative |= negative[i];
         }
@@ -181,7 +202,10 @@ public class PcbAnalyzer {
                 boolean early = c != null && (c.function().isDrill() || c.function() == LayerFunction.SOLDERMASK);
                 int when = early ? 0 : negative[i] ? 2 : 1;
                 if (when == pass) {
-                    layers[i] = measure(files.get(i), c, outline, usableOutline, depth, setHasDrill, dfm, planes);
+                    layers[i] = (superseded[i]
+                            ? measureAlone(files.get(i), c)
+                            : measure(files.get(i), c, outline, usableOutline, depth, setHasDrill, dfm, planes))
+                            .withStackPosition(positions.get(i));
                 }
             }
         }
@@ -401,14 +425,15 @@ public class PcbAnalyzer {
      * <p>They are parsed a second time when measured. A profile is a handful of draws, so keeping
      * them for the edge-clearance check and parsing them twice both cost next to nothing.
      */
-    private static List<GerberDocument> outlineDocuments(List<PcbFile> files, List<LayerClassification> classifications) {
+    private static List<GerberDocument> outlineDocuments(List<PcbFile> files, List<LayerClassification> classifications,
+                                                         boolean[] superseded) {
         // An outline that encloses no board is reclassified in place, so the layer it becomes is
         // what the specification reports and its extent is never the board's size.
         List<GerberDocument> docs = new ArrayList<>();
         for (int i = 0; i < files.size(); i++) {
             LayerClassification classification = classifications.get(i);
             String content = files.get(i).getContent();
-            if (classification == null || classification.function() != LayerFunction.OUTLINE
+            if (superseded[i] || classification == null || classification.function() != LayerFunction.OUTLINE
                     || content == null || content.isBlank()) {
                 continue;
             }
@@ -515,6 +540,35 @@ public class PcbAnalyzer {
             dfm.addGerber(file.getFileName(), classification, function, doc);
             return measure(file.getFileName(), doc, classification, outline,
                     function.isCopper() ? dfm.copperContext(classification, doc) : null);
+        } catch (RuntimeException e) {
+            log.warn("Could not parse {}: {}", file.getFileName(), e.toString());
+            return AnalyzedLayer.builder(file.getFileName())
+                    .classification(classification)
+                    .warnings(List.of(e.toString()))
+                    .build();
+        }
+    }
+
+    /**
+     * Measure a file that is a {@linkplain DuplicateSets second copy} of a layer the board already
+     * has: by itself, against no outline and into no correlation. Its figures describe that file
+     * and are kept so the layer list stays complete; none of them reaches the specification.
+     */
+    private static AnalyzedLayer measureAlone(PcbFile file, LayerClassification classification) {
+        String content = file.getContent();
+        if (content == null || content.isBlank()) {
+            return AnalyzedLayer.builder(file.getFileName()).classification(classification).build();
+        }
+        LayerFunction function = classification == null ? LayerFunction.UNKNOWN : classification.function();
+        try {
+            if (isExcellon(content, function)) {
+                DrillDocument doc = new ExcellonParser().parse(content);
+                doc.setFileName(file.getFileName());
+                return measure(file.getFileName(), doc, classification);
+            }
+            GerberDocument doc = new GerberParser().parse(content);
+            doc.setFileName(file.getFileName());
+            return measure(file.getFileName(), doc, classification, null, null);
         } catch (RuntimeException e) {
             log.warn("Could not parse {}: {}", file.getFileName(), e.toString());
             return AnalyzedLayer.builder(file.getFileName())

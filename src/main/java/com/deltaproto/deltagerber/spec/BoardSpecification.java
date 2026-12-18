@@ -77,6 +77,8 @@ public final class BoardSpecification {
     private final HoleSpacingResult holeSpacing;
     private final BoardStack stack;
     private final List<AnalyzedLayer> layers;
+    private final int setCount;
+    private final List<AnalyzedLayer> supersededLayers;
 
     private BoardSpecification(Double sizeXMm, Double sizeYMm, BoundingBox bounds, Integer copperLayerCount,
                                BoardSide solderMaskSide, BoardSide silkscreenSide, BoardSide stencilSide,
@@ -84,7 +86,10 @@ public final class BoardSpecification {
                                Double minClearanceMm, Double minConductorWidthUm,
                                boolean hasDrill, boolean hasCopper, boolean hasOutline,
                                ViaInPadResult viaInPad, AnnularRingResult annularRing,
-                               HoleSpacingResult holeSpacing, BoardStack stack, List<AnalyzedLayer> layers) {
+                               HoleSpacingResult holeSpacing, BoardStack stack, List<AnalyzedLayer> layers,
+                               int setCount, List<AnalyzedLayer> supersededLayers) {
+        this.setCount = setCount;
+        this.supersededLayers = supersededLayers;
         this.holeSpacing = holeSpacing;
         this.sizeXMm = sizeXMm;
         this.sizeYMm = sizeYMm;
@@ -167,7 +172,20 @@ public final class BoardSpecification {
     public static BoardSpecification from(List<AnalyzedLayer> layers, ViaInPadResult viaInPad,
                                           BoardStack stack, AnnularRingResult annularRing,
                                           HoleSpacingResult holeSpacing) {
-        List<AnalyzedLayer> safe = layers == null ? List.of() : List.copyOf(layers);
+        List<AnalyzedLayer> all = layers == null ? List.of() : List.copyOf(layers);
+        // An upload holding the board twice is reduced from one copy of it: see DuplicateSets.
+        DuplicateSets sets = DuplicateSets.of(all);
+        List<AnalyzedLayer> safe = all;
+        List<AnalyzedLayer> superseded = List.of();
+        if (sets.found()) {
+            List<AnalyzedLayer> kept = new java.util.ArrayList<>(all.size());
+            List<AnalyzedLayer> dropped = new java.util.ArrayList<>();
+            for (int i = 0; i < all.size(); i++) {
+                (sets.isSuperseded(i) ? dropped : kept).add(all.get(i));
+            }
+            safe = List.copyOf(kept);
+            superseded = List.copyOf(dropped);
+        }
         BoardStack given = stack == null ? BoardStack.empty() : stack;
         BoardStack resolvedStack = given.getEntries().isEmpty()
                 ? BoardStack.of(BoardStack.estimate(safe).getEntries(), given.getBoardThicknessPm())
@@ -191,7 +209,7 @@ public final class BoardSpecification {
                 safe.stream().anyMatch(l -> l.getFunction().isDrill()),
                 safe.stream().anyMatch(l -> l.getFunction().isCopper()),
                 safe.stream().anyMatch(l -> l.getFunction() == LayerFunction.OUTLINE),
-                viaInPad, annularRing, holeSpacing, resolvedStack, safe);
+                viaInPad, annularRing, holeSpacing, resolvedStack, all, sets.count(), superseded);
     }
 
     /**
@@ -268,7 +286,10 @@ public final class BoardSpecification {
         return bounds;
     }
 
-    /** Number of copper layers found, or null when there are none. */
+    /**
+     * Number of copper layers found, or null when there are none. An upload that holds the board
+     * more than once ({@link #getSetCount()}) counts the layers of one copy.
+     */
     public Integer getCopperLayerCount() {
         return copperLayerCount;
     }
@@ -345,7 +366,7 @@ public final class BoardSpecification {
      */
     @Beta("validated against HQDFM on one board")
     public Double getMinEdgeClearanceMm() {
-        return min(layers, AnalyzedLayer::getMinEdgeClearanceMm);
+        return min(boardLayers(), AnalyzedLayer::getMinEdgeClearanceMm);
     }
 
     /**
@@ -356,7 +377,7 @@ public final class BoardSpecification {
      */
     @Beta("validated against HQDFM on one board")
     public Double getMinDrillClearanceMm() {
-        return min(layers, AnalyzedLayer::getMinDrillClearanceMm);
+        return min(boardLayers(), AnalyzedLayer::getMinDrillClearanceMm);
     }
 
     /**
@@ -383,7 +404,7 @@ public final class BoardSpecification {
     @Beta("validated against HQDFM on two boards; see issue #11")
     public Integer getFloatingCopperCount() {
         Integer total = null;
-        for (AnalyzedLayer layer : layers) {
+        for (AnalyzedLayer layer : boardLayers()) {
             if (layer.getFloatingCopper() != null) {
                 total = (total == null ? 0 : total) + layer.getFloatingCopper().getCount();
             }
@@ -688,7 +709,7 @@ public final class BoardSpecification {
     }
 
     private List<FormatSpec> statedFormats(java.util.function.Predicate<AnalyzedLayer> include) {
-        return layers.stream()
+        return boardLayers().stream()
                 .filter(include)
                 .map(AnalyzedLayer::getFormatSpec)
                 .filter(java.util.Objects::nonNull)
@@ -710,9 +731,40 @@ public final class BoardSpecification {
         return List.copyOf(distinct);
     }
 
-    /** Every analysed file, in the order given. */
+    /** Every analysed file, in the order given — {@linkplain #getSupersededLayers() superseded} ones included. */
     public List<AnalyzedLayer> getLayers() {
         return layers;
+    }
+
+    /** The files every figure here is taken from: all of them, less the superseded copies. */
+    private List<AnalyzedLayer> boardLayers() {
+        if (supersededLayers.isEmpty()) {
+            return layers;
+        }
+        java.util.Set<AnalyzedLayer> dropped = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        dropped.addAll(supersededLayers);
+        return layers.stream().filter(l -> !dropped.contains(l)).toList();
+    }
+
+    /**
+     * How many copies of the board the upload holds: 1 for an ordinary set, 2 when, say, Altium's
+     * {@code Gerber/} and {@code GerberX2/} folders were zipped together. See {@link DuplicateSets}.
+     */
+    public int getSetCount() {
+        return setCount;
+    }
+
+    /** True when the upload holds the board more than once. */
+    public boolean hasDuplicateSets() {
+        return setCount > 1;
+    }
+
+    /**
+     * The files left out of every figure here because they are a second copy of a layer the board
+     * already has. Empty for an ordinary set. They are still listed in {@link #getLayers()}.
+     */
+    public List<AnalyzedLayer> getSupersededLayers() {
+        return supersededLayers;
     }
 
     @Override
