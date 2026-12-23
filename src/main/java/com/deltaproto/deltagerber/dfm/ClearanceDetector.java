@@ -91,6 +91,10 @@ public final class ClearanceDetector {
                 if (netF == netE || nets.sameName(netE, netF)) {
                     return;
                 }
+                Clearance current = best.get(key(netE, netF));
+                if (ce.fartherThan(cf, current == null ? cutoffMm : Math.min(cutoffMm, current.distanceMm()))) {
+                    return;
+                }
                 double d = ce.distance(cf);
                 if (d >= cutoffMm || !improves(best, netE, netF, d)) {
                     return;
@@ -116,6 +120,9 @@ public final class ClearanceDetector {
     private static void measureToClear(CopperNets nets, Feature fe, int netE, Capsule ce,
                                        Feature clear, Capsule edge, double cutoffMm, Map<Long, Clearance> best,
                                        FloatingCopperResult floating) {
+        if (ce.fartherThan(edge, cutoffMm)) {
+            return;
+        }
         CopperGeometry g = nets.geometry();
         double d = ce.distance(edge);
         if (d >= cutoffMm) {

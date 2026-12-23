@@ -63,7 +63,47 @@ public final class Capsule {
 
     /** Whether the point lies strictly inside the solid body — never for a bare edge. */
     public boolean contains(double px, double py) {
-        return r > 0 && axisDistanceTo(px, py) < r;
+        if (r <= 0) {
+            return false;
+        }
+        double far = r + MARGIN_MM;
+        return axisDistanceSq(px, py) <= far * far && axisDistanceTo(px, py) < r;
+    }
+
+    /**
+     * Slack on the quick tests that go before an exact distance, so that rounding can never make
+     * one reject what the exact figure would have kept. Far above rounding error on a board's
+     * coordinates and far below any distance that matters.
+     */
+    private static final double MARGIN_MM = 1e-9;
+
+    /**
+     * Whether the two bodies are certainly more than {@code limitMm} apart — the cheap question to
+     * ask before {@link #distance}, whose {@code Math.hypot} calls dominate a check that looks at
+     * every pair in reach. False only means "measure it".
+     */
+    public boolean fartherThan(Capsule o, double limitMm) {
+        double reach = limitMm + r + o.r + MARGIN_MM;
+        double gapX = Math.max(Math.min(x1, x2) - Math.max(o.x1, o.x2), Math.min(o.x1, o.x2) - Math.max(x1, x2));
+        double gapY = Math.max(Math.min(y1, y2) - Math.max(o.y1, o.y2), Math.min(o.y1, o.y2) - Math.max(y1, y2));
+        if (gapX > reach || gapY > reach) {
+            return true;
+        }
+        double sq = reach * reach;
+        return axisDistanceSq(o.x1, o.y1) > sq && axisDistanceSq(o.x2, o.y2) > sq
+                && o.axisDistanceSq(x1, y1) > sq && o.axisDistanceSq(x2, y2) > sq
+                && axisIntersection(o) == null;
+    }
+
+    /** Squared distance from the point to the axis; no allocation, no {@code hypot}. */
+    private double axisDistanceSq(double px, double py) {
+        double vx = x2 - x1;
+        double vy = y2 - y1;
+        double l2 = vx * vx + vy * vy;
+        double t = l2 == 0 ? 0 : Math.max(0, Math.min(1, ((px - x1) * vx + (py - y1) * vy) / l2));
+        double dx = px - (x1 + t * vx);
+        double dy = py - (y1 + t * vy);
+        return dx * dx + dy * dy;
     }
 
     /** Distance between the two axes: zero when they cross. */

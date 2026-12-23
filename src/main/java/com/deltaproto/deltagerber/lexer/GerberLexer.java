@@ -47,6 +47,10 @@ public class GerberLexer {
         List<int[]> extRanges = new ArrayList<>(); // [start, length] of each extended command
         StringBuilder remaining = new StringBuilder();
         int lastEnd = 0;
+        // Line of the current command, counted on from the previous one: counting each from the
+        // top of the file is quadratic, and a file can hold a hundred thousand of these blocks.
+        int extLine = 1;
+        int countedTo = 0;
         Matcher extMatcher = EXTENDED_COMMAND.matcher(content);
 
         while (extMatcher.find()) {
@@ -57,7 +61,9 @@ public class GerberLexer {
             extRanges.add(new int[]{extMatcher.start(), extMatcher.end() - extMatcher.start()});
 
             // Calculate line number at start of this extended command
-            int lineNum = countLines(content, extMatcher.start());
+            extLine += countNewlines(content, countedTo, extMatcher.start());
+            countedTo = extMatcher.start();
+            int lineNum = extLine;
             int position = extMatcher.start();
 
             // A single %...% block can contain multiple commands separated by *.
@@ -111,13 +117,19 @@ public class GerberLexer {
         String[] lines = remaining.toString().split("\n");
         int lineNum = 0;
         int charPos = 0;
+        int removedBefore = 0;  // extended commands taken out ahead of charPos; only ever grows
 
         for (String line : lines) {
             lineNum++;
             String trimmedLine = line.trim();
             if (!trimmedLine.isEmpty()) {
-                // Find position of this line in original content using pre-computed offsets
-                int origPos = findOriginalPositionFast(charPos, extRanges, cumulativeOffset);
+                // Position of this line in the original content: add back every extended command
+                // that started at or before it. Lines come in order, so the search resumes.
+                while (removedBefore < extRanges.size()
+                        && extRanges.get(removedBefore)[0] - cumulativeOffset[removedBefore] <= charPos) {
+                    removedBefore++;
+                }
+                int origPos = charPos + cumulativeOffset[removedBefore];
                 tokenizeSimpleCommandsWithPosition(trimmedLine, lineNum, origPos, simpleTokens);
             }
             charPos += line.length() + 1; // +1 for newline
@@ -147,30 +159,10 @@ public class GerberLexer {
         }
     }
 
-    private int findOriginalPositionFast(int remainingPos, List<int[]> extRanges, int[] cumulativeOffset) {
-        // Binary search to find how many extended commands are before this position
-        int count = 0;
-        int adjustedPos = remainingPos;
-        for (int i = 0; i < extRanges.size(); i++) {
-            int[] range = extRanges.get(i);
-            int origStart = range[0];
-            // The original start minus all previous removals gives us the position in remaining string
-            int remainingStart = origStart - cumulativeOffset[i];
-            if (remainingStart <= remainingPos) {
-                count = i + 1;
-            } else {
-                break;
-            }
-        }
-        return remainingPos + cumulativeOffset[count];
-    }
-
-    private int countLines(String content, int pos) {
-        int lines = 1;
-        for (int i = 0; i < pos && i < content.length(); i++) {
-            if (content.charAt(i) == '\n') {
-                lines++;
-            }
+    private static int countNewlines(String content, int from, int to) {
+        int lines = 0;
+        for (int i = from; i < to; i++) {
+            if (content.charAt(i) == '\n') lines++;
         }
         return lines;
     }

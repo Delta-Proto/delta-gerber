@@ -57,6 +57,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import java.util.regex.Pattern;
 
 /**
@@ -256,35 +258,58 @@ public class PcbAnalyzer {
         }
 
         AnalyzedLayer[] layers = new AnalyzedLayer[parsed.size()];
+        BoundingBox board = usableOutline ? outline : null;
         for (int pass = 0; pass < 2; pass++) {
+            List<Supplier<AnalyzedLayer>> work = new ArrayList<>();
+            List<Integer> at = new ArrayList<>();
             for (int i = 0; i < parsed.size(); i++) {
                 ParsedLayer p = parsed.get(i);
                 LayerClassification c = p.classification();
                 boolean early = p.drill() != null
                         || c != null && (c.function().isDrill() || c.function() == LayerFunction.SOLDERMASK);
                 if (early == (pass == 0)) {
-                    layers[i] = measureParsed(p, usableOutline ? outline : null, dfm, planes);
+                    work.add(prepareParsed(p, board, dfm, planes));
+                    at.add(i);
                 }
             }
+            // One layer's measurement needs nothing from another's, and on a dense board each takes
+            // seconds. The documents are all in memory already, so unlike analyze(files) there is
+            // nothing to gain by going one at a time.
+            IntStream.range(0, work.size()).parallel().forEach(k -> layers[at.get(k)] = work.get(k).get());
         }
         dfm.correlate();
         return BoardSpecification.from(List.of(layers), dfm.viaInPad(), null, dfm.annularRing(),
                 dfm.holeSpacing());
     }
 
-    private static AnalyzedLayer measureParsed(ParsedLayer p, BoundingBox outline, DfmCollector dfm,
-                                               PlaneExtent planes) {
+    /**
+     * Hand a layer to the set-wide collectors, and return its own measurement as work that touches
+     * nothing shared and so can run beside the other layers'.
+     */
+    private static Supplier<AnalyzedLayer> prepareParsed(ParsedLayer p, BoundingBox outline, DfmCollector dfm,
+                                                         PlaneExtent planes) {
         LayerClassification c = p.classification();
         LayerFunction function = c == null ? LayerFunction.UNKNOWN : c.function();
         try {
             if (p.drill() != null) {
                 dfm.addDrill(p.drill(), function);
-                return measure(p.fileName(), p.drill(), c);
+                return () -> measuredOrWarned(p, c, () -> measure(p.fileName(), p.drill(), c));
             }
             GerberDocument doc = planes.copperOf(function, p.gerber());
             dfm.addGerber(p.fileName(), c, function, doc);
-            return measure(p.fileName(), doc, c, outline,
-                    function.isCopper() ? dfm.copperContext(c, doc) : null);
+            CopperContext context = function.isCopper() ? dfm.copperContext(c, doc) : null;
+            return () -> measuredOrWarned(p, c, () -> measure(p.fileName(), doc, c, outline, context));
+        } catch (RuntimeException e) {
+            return () -> measuredOrWarned(p, c, () -> {
+                throw e;
+            });
+        }
+    }
+
+    private static AnalyzedLayer measuredOrWarned(ParsedLayer p, LayerClassification c,
+                                                  Supplier<AnalyzedLayer> measurement) {
+        try {
+            return measurement.get();
         } catch (RuntimeException e) {
             log.warn("Could not measure {}: {}", p.fileName(), e.toString());
             return AnalyzedLayer.builder(p.fileName()).classification(c).warnings(List.of(e.toString())).build();
