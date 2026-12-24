@@ -348,6 +348,16 @@ class PolarityMaskHelper {
         return d.toString();
     }
 
+    /**
+     * {@code sheet} with {@code holes} — the data of a non-zero path, as {@link #inkedPath}
+     * returns — cut out of it, as the data of one non-zero fill path.
+     */
+    static String cutOut(java.awt.geom.Rectangle2D sheet, String holes) {
+        java.awt.geom.Area area = new java.awt.geom.Area(sheet);
+        area.subtract(area(holes));
+        return PathMerger.shapePath(area, true);
+    }
+
     /** Above this much path data a masked set keeps its mask rather than being cut as geometry. */
     private static final int RESOLVE_LIMIT_CHARS = 1_500_000;
 

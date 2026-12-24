@@ -288,7 +288,7 @@
             touch-action: none; user-select: none; -webkit-user-select: none;
         }
         #svg-container:active { cursor: grabbing; }
-        #svg-content { transform-origin: 0 0; }
+        #svg-content { transform-origin: 0 0; will-change: transform; }
         /* An opaque card on top of the grid: the canvas is navy in both themes, and faint,
            translucent text on it read as part of the grid rather than as an invitation. */
         .drop-zone {
@@ -946,7 +946,8 @@
         }
 
         // ===== Send files to server for rendering =====
-        function buildLayerBody(files) {
+        /** `options` goes last: a server that does not know the line reads the files and stops there. */
+        function buildLayerBody(files, options) {
             const encoder = new TextEncoder();
             const parts = [];
             for (const f of files) {
@@ -961,13 +962,47 @@
                 parts.push(contentBytes);
                 parts.push(encoder.encode('\n'));
             }
+            if (options) parts.push(encoder.encode('OPTIONS\t' + options.join('\t') + '\n'));
             return new Blob(parts);
         }
 
         async function sendRenderRequest(files) {
-            const resp = await fetch(`${API_BASE}/render`, {method: 'POST', body: buildLayerBody(files)});
+            const resp = await fetch(`${API_BASE}/render`, {method: 'POST',
+                body: buildLayerBody(files, ['analysis=later'])});
             if (!resp.ok) throw new Error('Server error: ' + resp.status);
             return await resp.json();
+        }
+
+        // ===== Board analysis =====
+        // The DFM checks take far longer than the drawing on a dense board, so the board is shown
+        // first and they follow in a request of their own. A server that does not know
+        // `analysis=later` answers with the analysis already in the render response, and nothing
+        // more is asked of it.
+        let analysisRun = null;     // the pending request, or null
+
+        function adoptAnalysis(data) {
+            if (analysisRun) analysisRun.abort();
+            analysisRun = null;
+            pcbInfo = data.pcbInfo || null;
+            dfmMarker = null;
+            if (!('pcbInfo' in data)) {
+                const run = analysisRun = new AbortController();
+                const body = buildLayerBody(projectFiles, ['analysis=only']);
+                fetch(`${API_BASE}/render`, {method: 'POST', body, signal: run.signal})
+                    .then(r => { if (!r.ok) throw new Error('Server error: ' + r.status); return r.json(); })
+                    .then(d => { if (analysisRun === run) pcbInfo = d.pcbInfo || null; })
+                    .catch(e => { if (analysisRun === run) console.error('Board analysis failed:', e); })
+                    .finally(() => {
+                        if (analysisRun !== run) return;    // other files were opened meanwhile
+                        analysisRun = null;
+                        showAnalysis();
+                    });
+            }
+            showAnalysis();
+        }
+        function showAnalysis() {
+            renderPcbInfoTab();
+            if (currentView === 'pcbinfo') refreshPcbInfoPanel();
         }
 
         // ===== Download realistic view as PNG thumbnail =====
@@ -1210,9 +1245,7 @@
             renderCentroidTable();
             warnings = data.warnings || [];
             renderWarningsTab();
-            pcbInfo = data.pcbInfo || null;
-            dfmMarker = null;
-            renderPcbInfoTab();
+            adoptAnalysis(data);
 
             await adoptLayerTypes(data.layers);
 
@@ -1233,6 +1266,7 @@
             currentView = 'layers';
             document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === 'layers'));
             document.getElementById('paste-controls').classList.add('hidden');
+            place = null;
             renderSvg();
             renderLayerList();
             fitToView();
@@ -1425,7 +1459,11 @@
             // A selection that has become (or stopped being) the bottom side turns the view over.
             const svg = svgContent.querySelector('svg');
             if (svg) {
+                const viewport = svg.querySelector('#viewport');
+                const before = viewport && viewport.getAttribute('transform');
                 setViewportFlip(svg, viewFlipped());
+                // Turned over, the board stays where it was being looked at.
+                if (viewport && viewport.getAttribute('transform') !== before) keepPlace();
                 drawDfmMarker(svg);
             }
         }
@@ -1486,10 +1524,7 @@
                     warnings = data.warnings || [];
                     renderWarningsTab();
                     if (currentView === 'warnings') { refreshWarningsPanel(); }
-                    pcbInfo = data.pcbInfo || null;
-                    dfmMarker = null;
-                    renderPcbInfoTab();
-                    if (currentView === 'pcbinfo') { refreshPcbInfoPanel(); }
+                    adoptAnalysis(data);
                     // Picking "Auto" sends AUTO; this is where the detected type comes back. The
                     // server also overrides a drill file typed as anything else.
                     await adoptLayerTypes(data.layers);
@@ -1699,7 +1734,7 @@
             if (view === 'bottom' && !realisticBottomSvg) return;
             if (view === 'centroid' && (!components || components.length === 0)) return;
             if (view === 'warnings' && (!warnings || warnings.length === 0)) return;
-            if (view === 'pcbinfo' && !pcbInfo) return;
+            if (view === 'pcbinfo' && !pcbInfo && !analysisRun) return;
             currentView = view;
             document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === view));
             document.getElementById('paste-controls').classList.toggle('hidden', view !== 'top' && view !== 'bottom');
@@ -1719,9 +1754,51 @@
                 refreshPcbInfoPanel();
             } else {
                 vc.classList.remove('hidden');
+                const was = place;      // renderSvg applies the old pan to the new view's frame
                 renderSvg();
-                fitToView();
+                place = was;
+                if (!keepPlace()) fitToView();
             }
+        }
+
+        // Switching between the layer view and the two board views keeps the place being looked
+        // at: the same zoom, and the same point of the board in the middle of the canvas. The
+        // views do not share a frame — each SVG has its own viewBox, and the bottom is mirrored —
+        // so the place is remembered as a board coordinate (mm, Gerber frame) rather than as a
+        // pan, and turned back into one for the view being shown. Cleared when a set is loaded.
+        let place = null;               // {x, y, scale}, or null: fit the board
+
+        /** The viewBox of the SVG on show, as numbers, or null. */
+        function shownViewBox() {
+            const svg = svgContent.querySelector('svg');
+            const vb = svg && svg.getAttribute('viewBox');
+            if (!vb) return null;
+            const [vx, vy, vw, vh] = vb.split(/[ ,]+/).map(Number);
+            return [vx, vy, vw, vh].every(Number.isFinite) ? {vx, vy, vw, vh} : null;
+        }
+
+        /** Remember the board point at the middle of the canvas. Called whenever the view moves. */
+        function rememberPlace() {
+            const b = shownViewBox();
+            const rect = svgContainer.getBoundingClientRect();
+            if (!b || !rect.width || !(scale > 0)) return;
+            const k = PX_PER_MM * scale;
+            const sx = b.vx + (rect.width / 2 - panX) / k;              // in the SVG's own frame
+            const sy = b.vy + (visibleHeight(rect) / 2 - panY) / k;
+            place = {x: viewX(sx, b.vx, b.vw), y: 2 * b.vy + b.vh - sy, scale};
+        }
+
+        /** Put the remembered place back in the middle of the canvas; false if there is none. */
+        function keepPlace() {
+            const b = shownViewBox();
+            const rect = svgContainer.getBoundingClientRect();
+            if (!place || !b || !rect.width) return false;
+            scale = place.scale;
+            const k = PX_PER_MM * scale;
+            panX = rect.width / 2 - (viewX(place.x, b.vx, b.vw) - b.vx) * k;
+            panY = visibleHeight(rect) / 2 - (2 * b.vy + b.vh - place.y - b.vy) * k;
+            updateTransform();
+            return true;
         }
 
         // ===== Version badge =====
@@ -1840,10 +1917,74 @@
             updateTransform();
         }
 
+        // The drawing is on a layer of its own (`will-change: transform` on #svg-content), which
+        // the browser moves and scales without drawing the board again — that is what keeps a
+        // dense board at full frame rate. The price is that such a layer is rasterised at the
+        // size it is *laid out* at and merely stretched by its transform, so a zoom done with
+        // the transform alone is a blurry enlargement. So the zoom is split in two: the SVG is
+        // laid out at `rasterScale` (its width and height — the resolution it is drawn at) and
+        // the transform carries only what is left over, scale / rasterScale. A pan never changes
+        // the scale and so never redraws anything.
+        //
+        // While a zoom runs the board is drawn again once the leftover passes REDRAW_ABOVE, but
+        // no more often than the board can afford: each redraw is timed, and the next waits
+        // REDRAW_REST times as long, so drawing takes a fixed share of the gesture however dense
+        // the board is. A fast zoom on a heavy board is therefore a little soft while it moves
+        // (never beyond the HARD limits), and every zoom is drawn exactly a moment after it stops.
+        const REDRAW_ABOVE = 1.12, REDRAW_BELOW = 0.5;      // leftover scale worth a redraw
+        const HARD_ABOVE = 2, HARD_BELOW = 0.3;             // leftover scale that always gets one
+        const REDRAW_REST = 4;
+        const SETTLE_AFTER_MS = 120;
+        let rasterScale = 0;            // the scale the SVG is laid out at; 0 = not laid out yet
+        let settleTimer = null;
+        let drawnSvg = null;            // the <svg> rasterScale was set on
+        let redrawAt = 0, redrawCost = 0;
+
+        /** Lay the SVG out at the current scale, so it is drawn at exactly this resolution. */
+        function redrawAtScale() {
+            const svg = svgContent.querySelector('svg');
+            const vb = svg && svg.getAttribute('viewBox');
+            if (!vb) { rasterScale = 0; return false; }
+            const [,,w,h] = vb.split(' ').map(Number);
+            svg.setAttribute('width', (w * scale) + 'mm');
+            svg.setAttribute('height', (h * scale) + 'mm');
+            rasterScale = scale;
+            // What it cost: the frame after next cannot start until this one has been drawn.
+            const t0 = redrawAt = performance.now();
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (redrawAt === t0) redrawCost = Math.max(0, performance.now() - t0 - 1000 / 60);
+            }));
+            return true;
+        }
+
         function updateTransform() {
-            svgContent.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            const svg = svgContent.querySelector('svg');
+            if (svg !== drawnSvg) { drawnSvg = svg; rasterScale = 0; }
+            const left = rasterScale ? scale / rasterScale : 0;
+            const wanted = !(left <= REDRAW_ABOVE && left >= REDRAW_BELOW);
+            const forced = !(left <= HARD_ABOVE && left >= HARD_BELOW);
+            const rested = performance.now() - redrawAt >= REDRAW_REST * redrawCost;
+            if (forced || (wanted && rested)) redrawAtScale();
+            clearTimeout(settleTimer);
+            if (rasterScale && rasterScale !== scale) {
+                settleTimer = setTimeout(() => { if (redrawAtScale()) applyTransform(); }, SETTLE_AFTER_MS);
+            }
+            applyTransform();
             zoomLevel.textContent = Math.round(scale * 100) + '%';
+            rememberPlace();
             updateGrid();
+        }
+
+        function applyTransform() {
+            if (!rasterScale) {
+                svgContent.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+                return;
+            }
+            // Drawn at its own resolution the layer is put on whole device pixels: a layer at a
+            // fractional offset is resampled, which softens every edge by half a pixel.
+            const left = scale / rasterScale, dpr = window.devicePixelRatio || 1;
+            const snap = v => left === 1 ? Math.round(v * dpr) / dpr : v;
+            svgContent.style.transform = `translate(${snap(panX)}px, ${snap(panY)}px) scale(${left})`;
         }
 
         /**
@@ -1886,8 +2027,10 @@
         function renderPcbInfoTab() {
             const tab = document.getElementById('pcbinfo-tab');
             if (!tab) return;
-            tab.disabled = !pcbInfo;
-            tab.style.opacity = pcbInfo ? 1 : 0.4;
+            const usable = !!(pcbInfo || analysisRun);
+            tab.disabled = !usable;
+            tab.style.opacity = usable ? 1 : 0.4;
+            tab.textContent = analysisRun ? 'PCB Information (analysing…)' : 'PCB Information';
         }
 
         /** A value cell, or a muted em-dash when the files do not answer the question. */
@@ -2027,7 +2170,11 @@
 
         function refreshPcbInfoPanel() {
             const el = document.getElementById('pcbinfo-content');
-            if (!pcbInfo) { el.innerHTML = '<div class="pcbinfo-intro">No PCB information.</div>'; return; }
+            if (!pcbInfo) {
+                el.innerHTML = `<div class="pcbinfo-intro">${analysisRun
+                    ? 'Running the board checks… The results appear here when they are done.' : 'No PCB information.'}</div>`;
+                return;
+            }
             const i = pcbInfo;
             const b = i.bounds;
 

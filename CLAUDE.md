@@ -128,8 +128,8 @@ back to "mask setter also assigns silk" — call order would then decide the leg
 
 ## Browser-optimised realistic view
 
-`MultiLayerSVGRenderer.setBrowserOptimized(true)` writes the realistic view the way a browser
-draws cheaply; the picture is the same. It is **opt-in** on the renderer and **on** in
+`MultiLayerSVGRenderer.setBrowserOptimized(true)` writes the realistic view — and the layer view,
+below — the way a browser draws cheaply; the picture is the same. It is **opt-in** on the renderer and **on** in
 `GerberViewerServer.renderRealisticSide`, and the PNG methods always rasterise the default output
 (Batik gains nothing from it). The default output is one element per Gerber object under three
 nested luminance masks; a browser pays per element (DOM node, style, paint record) and per mask (an
@@ -162,6 +162,74 @@ two outputs pixel for pixel at low resolution: the default output accumulates an
 file draws a line three times, and shows seams inside a pad EAGLE painted with a 0.1 mm brush; the
 merged path has neither. `BrowserOptimizedRealisticTest` compares block-averaged rasters instead.
 
+**The layer view is merged the same way** (`render` under the same setting, on in
+`GerberViewerServer`): each layer keeps its `<g class="layer">` — id, colour, `display`, opacity,
+which is everything the viewer touches — and holds `emitMerged`'s paths instead of one element per
+object; drill hits are circles in one fill path per grid cell, all wound one way so a nibbled slot
+adds up, and slots one round-capped stroke path per tool. Layer numbering, and so every mask and
+aperture id, is the default output's. Measured in Chrome on eight real sets: merging alone took the
+two worst from 4 and 6 frames a second while zooming to 60 and 40 (60 and 55 on its own layer, below),
+the response is about half the size, and the page has the board up 2–6× sooner. `flipY(false)` and polygonised output get the default writer; `renderInverse` always does.
+`BrowserOptimizedLayerViewTest` compares the rasters.
+
+**A region whose contours overlap is a path of its own, `fill-rule="evenodd"`** — which is what the
+default output writes — and is never resolved through `Area` except for a caller that needs one
+non-zero path (`fillPath`: a clip, a boolean). `Area` returns such a region as scanline slivers: one
+PADS plane of 46 contours, 0.9 MB in the file, came back as 680 000 subpaths and 31 MB of path data.
+
+**The two writers are not interchangeable on a macro with an exposure-off primitive.** The default
+output paints the "off" primitive in the clear colour, which in the layer view is the layer's own —
+so a donut macro (a disc, then a smaller disc with exposure 0) is a solid disc there. The merged
+output takes `MacroAperture.getShape()`, which subtracts it, and draws the ring. The merged picture
+is the right one; don't "fix" a comparison between them by making it solid again.
+
+**Single-quadrant arcs (G74) carry unsigned I/J**, and `GerberParser.arcCenter` picks the centre
+from the four sign combinations: the one that puts both ends on one circle with at most a quarter
+turn in the direction drawn. The flag used to be parsed and ignored, so the offsets were read as
+signed and about every other arc got its centre on the wrong side — a PADS plane (inch 2:4, G74)
+had 715 of 1 395 contour arcs sweeping more than 180°, drawn as a disc over each rounded antipad,
+and every measurement on that copper was of the wrong shape. `SingleQuadrantArcTest` pins it.
+
+## The viewer draws first and analyses afterwards
+
+On a dense board the DFM checks take several times longer than the drawing, so the page asks for
+them separately: a last line in the request body, `OPTIONS\tanalysis=later`, gets the render
+response without a `pcbInfo` member, and a second request with `analysis=only` gets
+`{"pcbInfo": …}` alone, shown in the tab when it arrives. **The option travels in the body, not the
+query**, so a host that only forwards the body to `GerberViewerServer.renderToJson(body)` — dp-3 does
+— serves both halves without knowing about either; a library that predates the line stops reading at
+it and answers whole, which the page also accepts (`'pcbInfo' in data`). The set is parsed twice,
+deliberately: the two requests share nothing but the body, because a host may answer each from a
+different sandboxed process. `renderToJson(body, analyse)` and `analysisToJson(body)` are the same
+choice for a caller that makes it itself; `DeferredAnalysisTest` pins that the two halves add up to
+the one-request answer byte for byte. The bundled server runs four threads so an analysis in flight
+does not hold up the next render.
+
+**The zoom is split between layout and transform, and that is what keeps it sharp.** The drawing
+sits on a layer of its own (`will-change: transform` on `#svg-content`, permanently), which the
+browser moves and scales without drawing the board again. Such a layer is rasterised at the size it
+is *laid out* at and only stretched by its transform, so the page lays the SVG out at `rasterScale`
+(its `width`/`height`) and gives the transform the leftover, `scale / rasterScale`. A pan redraws
+nothing. A zoom redraws once the leftover passes 12% of enlargement — but each redraw is timed and
+the next waits four times as long, so a board that takes 70 ms to draw is redrawn a few times a
+second and is slightly soft *while it moves*, never more than 2× — and exactly, 120 ms after the last
+change. Don't go back to putting the whole zoom in the transform under the hint (the first version:
+every zoom was a blurry enlargement until it stopped), and don't drop the hint (the two densest
+boards then zoom at 40 frames a second). At rest the layer is placed on whole device pixels; at a
+fractional offset the compositor resamples it and every edge softens by half a pixel.
+
+Both halves are there for Safari as much as for Chrome. WebKit never redraws a composited layer for
+its transform scale (bug 27684, open since 2009), so there the layout size is the *only* thing that
+sets the resolution; and it draws an SVG mask into a clamped bitmap (bugs 110357, 255734), which is
+why the stencil is a path (see *Paste and stencil*). The mask blur reproduces in Playwright's
+WebKit; the layer blur does not, because its screenshots are repainted rather than composited.
+
+**Switching views keeps the place.** The layer view and the two board views have different
+viewBoxes and the bottom is mirrored, so the page remembers the board point in the middle of the
+canvas (mm, Gerber frame) and the scale — `place`, updated on every move — and `keepPlace()` turns
+it into a pan for the view being shown. Turning the board over keeps the same point centred, so the
+picture mirrors about the middle of the canvas, not the middle of the board. A new set clears it.
+
 ## Id namespacing (two SVGs in one page)
 
 Ids are unique per HTML page, not per `<svg>`, and `render`/`renderInverse` number aperture defs
@@ -186,6 +254,11 @@ viewer's paste row (shown with Board Top / Board Bottom) switches one or the oth
 hover, and sets its opacity — all client-side, no re-render. Only the side's own paste file goes in
 (`filterForSide` and the server's twin filter both pass `PASTE_TOP` to the top render), and a side
 without one gets no groups, which is what greys the row out.
+
+In the browser-optimised output the stencil is **one path** — the foil with the apertures cut out
+by `PolarityMaskHelper.cutOut` — and there is no `stencil-mask`. A mask the size of the sheet (the
+board plus 300 mm a side) is an offscreen buffer the browser makes at whatever resolution it can
+afford, and zoomed in the apertures then have no sharp edge. The default output keeps the mask.
 
 ## Negative copper images (plane layers)
 

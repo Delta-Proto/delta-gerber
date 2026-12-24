@@ -76,6 +76,9 @@ final class PathMerger {
     /** How far a dropped vertex may lie from the outline that replaces it: 1.5 µm, in 10 nm. */
     private static final double SIMPLIFY_UNITS = 150;
 
+    /** A region written whole is written as the default output writes it, under the same Y flip. */
+    private static final SvgOptions EVEN_ODD_OPTIONS = SvgOptions.exact().setFlipY(true);
+
     private final boolean fillOnly;
     private final Function<GraphicsObject, String> fallback;
     private final Bucket[] grid;
@@ -373,6 +376,19 @@ final class PathMerger {
         Pen pen = fillPen(region);
         if (!boundsOverlap(contours)) {
             for (Contour c : contours) contour(pen, c);
+            return;
+        }
+        // Where they do overlap the even-odd rule is the answer, and SVG can say that itself:
+        // the region becomes a path of its own, arcs intact. Only a caller that needs one
+        // non-zero path (a clip, a boolean) has it resolved as geometry — Area returns such a
+        // region as scanline slivers, and one plane of 46 contours came back as 680 000
+        // subpaths, 31 MB of path data against 0.9 MB.
+        if (!fillOnly) {
+            StringBuilder d = new StringBuilder();
+            for (Contour c : contours) d.append(c.toSvgPath(EVEN_ODD_OPTIONS)).append(' ');
+            Bucket b = bucket(region);
+            if (b.extra == null) b.extra = new StringBuilder();
+            b.extra.append("      <path fill-rule=\"evenodd\" d=\"").append(d.toString().trim()).append("\"/>\n");
             return;
         }
         Path2D.Double path = new Path2D.Double(Path2D.WIND_EVEN_ODD);

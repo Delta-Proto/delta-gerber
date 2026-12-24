@@ -759,18 +759,16 @@ public class GerberParser {
             if (linearMode) {
                 currentContour.addLineTo(newX, newY);
             } else {
-                double centerX = currentX + (Double.isNaN(pendingI) ? 0 : pendingI);
-                double centerY = currentY + (Double.isNaN(pendingJ) ? 0 : pendingJ);
-                currentContour.addArcTo(newX, newY, centerX, centerY, clockwise);
+                double[] center = arcCenter(newX, newY);
+                currentContour.addArcTo(newX, newY, center[0], center[1], clockwise);
             }
         } else if (currentAperture != null) {
             GraphicsObject obj;
             if (linearMode) {
                 obj = new Draw(currentX, currentY, newX, newY, currentAperture);
             } else {
-                double centerX = currentX + (Double.isNaN(pendingI) ? 0 : pendingI);
-                double centerY = currentY + (Double.isNaN(pendingJ) ? 0 : pendingJ);
-                obj = new Arc(currentX, currentY, newX, newY, centerX, centerY, clockwise, currentAperture);
+                double[] center = arcCenter(newX, newY);
+                obj = new Arc(currentX, currentY, newX, newY, center[0], center[1], clockwise, currentAperture);
             }
             obj.setPolarity(currentPolarity);
             place(obj);
@@ -884,5 +882,44 @@ public class GerberParser {
             }
             emit(moved);
         }
+    }
+
+    /**
+     * The centre of the arc about to be drawn from the current point to {@code (endX, endY)}.
+     *
+     * <p>In multi-quadrant mode (G75) I and J are signed offsets and say it outright. In
+     * single-quadrant mode (G74) they are <em>unsigned</em> — the file states distances, not
+     * directions — and the arc is at most a quarter turn, so the centre is whichever of the
+     * four sign combinations puts both ends on one circle with a sweep of no more than 90° in
+     * the direction being drawn. Reading them as signed puts the centre on the wrong side of
+     * roughly every other arc: a PADS plane came out with a disc over each rounded corner.
+     */
+    private double[] arcCenter(double endX, double endY) {
+        double i = Double.isNaN(pendingI) ? 0 : pendingI;
+        double j = Double.isNaN(pendingJ) ? 0 : pendingJ;
+        if (multiQuadrant) {
+            return new double[] {currentX + i, currentY + j};
+        }
+        double[] best = null;
+        double bestError = Double.POSITIVE_INFINITY;
+        for (int sx = 1; sx >= -1; sx -= 2) {
+            for (int sy = 1; sy >= -1; sy -= 2) {
+                double cx = currentX + sx * Math.abs(i), cy = currentY + sy * Math.abs(j);
+                double start = Math.atan2(currentY - cy, currentX - cx);
+                double end = Math.atan2(endY - cy, endX - cx);
+                double sweep = clockwise ? start - end : end - start;
+                if (sweep < 0) sweep += 2 * Math.PI;
+                // A quarter turn at most; the slack is for a centre rounded to the file's grid.
+                if (sweep > Math.PI / 2 + 0.05) continue;
+                double error = Math.abs(Math.hypot(currentX - cx, currentY - cy) - Math.hypot(endX - cx, endY - cy));
+                if (error < bestError) {
+                    bestError = error;
+                    best = new double[] {cx, cy};
+                }
+                if (j == 0) break;
+            }
+            if (i == 0) break;
+        }
+        return best != null ? best : new double[] {currentX + i, currentY + j};
     }
 }

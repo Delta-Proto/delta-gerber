@@ -2,7 +2,9 @@ package com.deltaproto.deltagerber.renderer.svg;
 
 import com.deltaproto.deltagerber.align.DrillGerberAlignment;
 import com.deltaproto.deltagerber.model.drill.DrillDocument;
+import com.deltaproto.deltagerber.model.drill.DrillHit;
 import com.deltaproto.deltagerber.model.drill.DrillOperation;
+import com.deltaproto.deltagerber.model.drill.DrillSlot;
 import com.deltaproto.deltagerber.model.gerber.BoundingBox;
 import com.deltaproto.deltagerber.model.gerber.GerberDocument;
 import com.deltaproto.deltagerber.model.gerber.NegativeImage;
@@ -267,6 +269,10 @@ public class MultiLayerSVGRenderer {
      * {@code .pcb-silkscreen} one group, {@code .pcb-paste} / {@code .pcb-stencil} the hidden
      * paste groups, and {@link #setIdPrefix} applies as before. Element ids and structure
      * otherwise differ from the default output, so do not post-process one as the other.
+     *
+     * <p>{@link #render} is written the same way under this setting: every layer keeps its
+     * {@code <g class="layer">} with the same id, colour and opacity, but holds merged paths —
+     * Gerber artwork through {@link PathMerger}, drill hits as circles in a few fill paths.
      *
      * <p>A set the optimised structure cannot express exactly falls back to the default output
      * for that render: more than one soldermask layer or copper from both sides in one render
@@ -538,6 +544,11 @@ public class MultiLayerSVGRenderer {
         StringBuilder svg = new StringBuilder();
         appendSvgHeader(svg, minX, minY, width, height);
 
+        if (browserOptimized && flipY && !svgOptions.isPolygonize()) {
+            emitMergedLayers(svg, layers, minX, minY, width, height);
+            return namespaceIds(svg.toString());
+        }
+
         svg.append("<defs>\n");
         List<List<PolarityMaskHelper.PolarityGroup>> allLayerGroups = new ArrayList<>();
         emitLayerDefs(svg, layers, allLayerGroups, minX, minY, width, height);
@@ -547,6 +558,108 @@ public class MultiLayerSVGRenderer {
 
         svg.append("</svg>");
         return namespaceIds(svg.toString());
+    }
+
+    /**
+     * The layer view as {@link #setBrowserOptimized} describes it: the same {@code <g class="layer">}
+     * per layer, with the same id, colour and opacity, holding a few merged paths instead of one
+     * element per object. Layer numbering (and so every mask and aperture id) is the default
+     * output's. A layer the merger cannot write is emitted the default way, alone.
+     */
+    private void emitMergedLayers(StringBuilder svg, List<Layer> layers,
+                                  double minX, double minY, double width, double height) {
+        String maskRect = PolarityMaskHelper.createMaskRect(minX, minY, width, height, 1);
+        StringBuilder defs = new StringBuilder();
+        StringBuilder body = new StringBuilder();
+        int index = 0;
+        for (Layer layer : layers) {
+            body.append(String.format(Locale.US,
+                "  <g class=\"layer\" id=\"%s\" display=\"%s\" " +
+                "color=\"%s\" fill=\"currentColor\" stroke=\"none\" stroke-width=\"0\" opacity=\"%.2f\">\n",
+                sanitizeId(layer.getName()), layer.isVisible() ? "inline" : "none",
+                sanitizeColor(layer.getColor()), layer.getOpacity()));
+            if (layer.isGerber() && layer.getGerberDoc() != null) {
+                String maskPrefix = "L" + index + "_cm";
+                StringBuilder layerDefs = new StringBuilder();
+                StringBuilder layerBody = new StringBuilder();
+                try {
+                    emitMerged(layerBody, layerDefs, layer, layer.getGerberDoc().getObjects(), index,
+                        maskPrefix, maskRect);
+                } catch (PathMerger.UnsupportedObjectException e) {
+                    layerDefs.setLength(0);
+                    layerBody.setLength(0);
+                    String aperturePrefix = "L" + index + "_ap";
+                    SvgOptions options = svgOptions.copy().setApertureIdPrefix(aperturePrefix)
+                        .setDarkColor("currentColor").setClearColor("currentColor").setFlipY(flipY);
+                    for (Aperture aperture : layer.getGerberDoc().getApertures().values()) {
+                        layerDefs.append("  ")
+                            .append(aperture.toSvgDef(aperturePrefix + aperture.getDCode(), options)).append("\n");
+                    }
+                    List<PolarityMaskHelper.PolarityGroup> groups =
+                        PolarityMaskHelper.groupByPolarity(layer.getGerberDoc().getObjects());
+                    SvgOptions maskOptions = options.copy();
+                    maskOptions.setDarkColor("black").setClearColor("black");
+                    PolarityMaskHelper.generateMaskDefs(layerDefs, groups, maskPrefix, maskRect, maskOptions);
+                    PolarityMaskHelper.renderWithMasks(layerBody, groups, maskPrefix, options);
+                }
+                defs.append(layerDefs);
+                body.append(layerBody);
+            } else if (layer.isDrill()) {
+                emitMergedDrill(body, layer.getDrillDoc());
+            }
+            body.append("  </g>\n");
+            index++;
+        }
+        svg.append("<defs>\n").append(defs).append("</defs>\n");
+        svg.append(String.format(Locale.US,
+            "<g id=\"viewport\" transform=\"translate(0, %.6f) scale(1,-1)\" stroke-width=\"0\">\n",
+            minY + height + minY));
+        svg.append(body).append("</g>\n</svg>");
+    }
+
+    /** Cells per axis the holes of a drill file are spread over, so the browser can cull them. */
+    private static final int DRILL_CELLS = 8;
+
+    /**
+     * A drill file as merged paths: its hits as circles in one fill path per grid cell, its slots
+     * as one round-capped stroke path per tool diameter. Every circle is wound the same way, so
+     * overlapping hits — a slot nibbled as a row of holes — add up instead of cancelling.
+     */
+    private void emitMergedDrill(StringBuilder svg, DrillDocument doc) {
+        if (doc == null) return;
+        BoundingBox extent = doc.getBoundingBox();
+        boolean gridded = extent != null && extent.isValid() && extent.getWidth() > 0 && extent.getHeight() > 0;
+        Map<Integer, StringBuilder> hits = new TreeMap<>();
+        Map<Double, StringBuilder> slots = new TreeMap<>();
+        for (DrillOperation op : doc.getOperations()) {
+            if (op.getTool() == null) continue;
+            double diameter = op.getTool().getDiameter();
+            if (op instanceof DrillHit hit) {
+                int cell = 0;
+                if (gridded) {
+                    int cx = (int) ((hit.getX() - extent.getMinX()) / extent.getWidth() * DRILL_CELLS);
+                    int cy = (int) ((hit.getY() - extent.getMinY()) / extent.getHeight() * DRILL_CELLS);
+                    cell = Math.max(0, Math.min(DRILL_CELLS - 1, cy)) * DRILL_CELLS
+                        + Math.max(0, Math.min(DRILL_CELLS - 1, cx));
+                }
+                PathMerger.circle(hits.computeIfAbsent(cell, k -> new StringBuilder()),
+                    hit.getX(), hit.getY(), diameter / 2, true);
+            } else if (op instanceof DrillSlot slot) {
+                slots.computeIfAbsent(diameter, k -> new StringBuilder()).append(String.format(Locale.US,
+                    "M%.5f %.5fL%.5f %.5f", slot.getStartX(), slot.getStartY(), slot.getEndX(), slot.getEndY()));
+            } else {
+                String opSvg = op.toSvg();
+                if (opSvg != null && !opSvg.isEmpty()) svg.append("    ").append(opSvg).append("\n");
+            }
+        }
+        for (StringBuilder d : hits.values()) {
+            if (d.length() > 0) svg.append("    <path d=\"").append(d).append("\"/>\n");
+        }
+        for (Map.Entry<Double, StringBuilder> e : slots.entrySet()) {
+            svg.append(String.format(Locale.US,
+                "    <path d=\"%s\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"%.6f\" "
+                + "stroke-linecap=\"round\"/>\n", e.getValue(), e.getKey()));
+        }
     }
 
     /**
@@ -1566,24 +1679,25 @@ public class MultiLayerSVGRenderer {
                     .append(art).append("  </g>\n");
             }
             if (anyPaste) {
-                String stencilRectAttrs = stencilRectAttrs(outlineLayer, globalBounds);
-                defs.append(String.format("  <mask id=\"stencil-mask\" maskUnits=\"userSpaceOnUse\" %s>\n",
-                    stencilRectAttrs));
-                defs.append(String.format("    <rect %s fill=\"white\"/>\n", stencilRectAttrs));
                 body.append(String.format(
                     "  <g class=\"pcb-paste\" display=\"none\" fill=\"currentColor\" color=\"%s\" " +
                     "stroke=\"none\" stroke-width=\"0\">\n", PASTE_COLOR));
+                StringBuilder apertures = new StringBuilder();
                 for (Layer layer : pasteLayers) {
                     if (!layer.isGerber()) continue;
-                    defs.append(String.format("    <use href=\"#L%d_paste\" color=\"black\"/>\n", index.get(layer)));
                     body.append(String.format("    <use href=\"#L%d_paste\"/>\n", index.get(layer)));
+                    apertures.append(PolarityMaskHelper.inkedPath(
+                        PolarityMaskHelper.groupByPolarity(layer.getGerberDoc().getObjects())));
                 }
-                defs.append("  </mask>\n");
                 body.append("  </g>\n");
+                // The foil with its apertures cut out as geometry — one path, no mask. A mask the
+                // size of the sheet is an offscreen buffer the browser may make at whatever
+                // resolution it can afford, and the apertures then have no sharp edge at any zoom.
                 body.append(String.format(
                     "  <g class=\"pcb-stencil\" display=\"none\">\n" +
-                    "    <rect %s fill=\"%s\" mask=\"url(#stencil-mask)\"/>\n" +
-                    "  </g>\n", stencilRectAttrs, STENCIL_COLOR));
+                    "    <path fill=\"%s\" d=\"%s\"/>\n" +
+                    "  </g>\n", STENCIL_COLOR,
+                    PolarityMaskHelper.cutOut(stencilRect(outlineLayer, globalBounds), apertures.toString())));
             }
         } catch (PathMerger.UnsupportedObjectException e) {
             return null;
@@ -1701,13 +1815,19 @@ public class MultiLayerSVGRenderer {
 
     /** The stencil foil: a square {@link #STENCIL_MARGIN_MM} beyond the board on every side. */
     private static String stencilRectAttrs(Layer outlineLayer, BoundingBox globalBounds) {
+        java.awt.geom.Rectangle2D r = stencilRect(outlineLayer, globalBounds);
+        return String.format(Locale.US,
+            "x=\"%.6f\" y=\"%.6f\" width=\"%.6f\" height=\"%.6f\"",
+            r.getX(), r.getY(), r.getWidth(), r.getHeight());
+    }
+
+    private static java.awt.geom.Rectangle2D stencilRect(Layer outlineLayer, BoundingBox globalBounds) {
         BoundingBox boardBounds = (outlineLayer != null && outlineLayer.isGerber()
                 && outlineLayer.getBoundingBox().isValid())
             ? outlineLayer.getBoundingBox() : globalBounds;
         double stencilSide = Math.max(boardBounds.getWidth(), boardBounds.getHeight())
             + 2 * STENCIL_MARGIN_MM;
-        return String.format(Locale.US,
-            "x=\"%.6f\" y=\"%.6f\" width=\"%.6f\" height=\"%.6f\"",
+        return new java.awt.geom.Rectangle2D.Double(
             boardBounds.getMinX() + boardBounds.getWidth() / 2 - stencilSide / 2,
             boardBounds.getMinY() + boardBounds.getHeight() / 2 - stencilSide / 2,
             stencilSide, stencilSide);

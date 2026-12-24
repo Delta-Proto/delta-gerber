@@ -195,7 +195,9 @@ public class BrowserOptimizedRealisticTest {
         assertFalse(optimized.contains("mech-mask"), "drill holes are in the board clip, not a mask");
         assertFalse(optimized.contains("sm-top-mask"), "the soldermask is painted over, not cut out");
         assertFalse(optimized.contains("cf-top-mask"), "the finish is clipped to the openings, not masked");
-        assertEquals(1, count(optimized, "<mask "), "only the hidden stencil sheet is masked: clears are geometry");
+        assertEquals(0, count(optimized, "<mask "), "clears are geometry, and so are the stencil's apertures");
+        assertTrue(Pattern.compile("<g class=\"pcb-stencil\" display=\"none\">\\s*<path fill=\"#[0-9a-f]{6}\" d=\"M[^\"]+\"/>\\s*</g>")
+            .matcher(optimized).find(), "the stencil is one path: the foil with the apertures cut out");
         assertTrue(optimized.contains("<clipPath id=\"board-outline\">"));
         assertTrue(optimized.contains("<clipPath id=\"sm-top-open\">"));
         assertEquals(0, count(optimized, "<line "), "no per-object strokes");

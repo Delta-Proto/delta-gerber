@@ -45,6 +45,8 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Simple HTTP server for the Gerber viewer web application.
@@ -64,6 +66,7 @@ public class GerberViewerServer {
 
     private final int port;
     private HttpServer server;
+    private ExecutorService executor;
 
     public GerberViewerServer(int port) {
         this.port = port;
@@ -75,7 +78,10 @@ public class GerberViewerServer {
         server.createContext("/api/gerber/render", new RenderHandler());
         server.createContext("/api/gerber/thumbnail", new ThumbnailHandler());
         server.createContext("/api/gerber/step", new StepHandler());
-        server.setExecutor(null);
+        // More than one thread: the analysis of a dense board runs for seconds behind the drawing
+        // and must not hold up the requests that follow it.
+        executor = Executors.newFixedThreadPool(4);
+        server.setExecutor(executor);
         server.start();
         log.info("Gerber Viewer Server started at http://localhost:{}", port);
     }
@@ -83,6 +89,9 @@ public class GerberViewerServer {
     public void stop() {
         if (server != null) {
             server.stop(0);
+        }
+        if (executor != null) {
+            executor.shutdownNow();
         }
     }
 
@@ -152,16 +161,183 @@ public class GerberViewerServer {
          * endpoint — without reimplementing the flow and drifting from it.
          */
         static String renderToJson(byte[] body) {
+            Map<String, String> options = optionsOf(body);
+            if ("only".equals(options.get("analysis"))) {
+                return analysisToJson(body);
+            }
+            return renderToJson(body, !"later".equals(options.get("analysis")));
+        }
+
+        /**
+         * What the page asked for beyond its files: a last line {@code OPTIONS\tname=value\t…}
+         * after them. It travels in the body rather than the query so that a host which only
+         * forwards the body to {@link #renderToJson(byte[])} — every host there was before the
+         * options — honours them without knowing they exist. A library that predates the line
+         * stops reading at it, which is where the files end anyway, and answers as it always did.
+         */
+        static Map<String, String> optionsOf(byte[] body) {
+            Map<String, String> options = new HashMap<>();
+            int pos = 0;
+            while (pos < body.length) {
+                int lineEnd = indexOf(body, (byte) '\n', pos);
+                if (lineEnd < 0) break;
+                String[] parts = new String(body, pos, lineEnd - pos, StandardCharsets.UTF_8).split("\t");
+                if (parts[0].equals("OPTIONS")) {
+                    for (int i = 1; i < parts.length; i++) {
+                        int eq = parts[i].indexOf('=');
+                        if (eq > 0) options.put(parts[i].substring(0, eq), parts[i].substring(eq + 1).trim());
+                    }
+                    break;
+                }
+                if (!parts[0].equals("FILE") || parts.length < 5) break;
+                try {
+                    pos = lineEnd + 1 + Integer.parseInt(parts[4].trim());
+                } catch (NumberFormatException e) {
+                    break;
+                }
+                if (pos < body.length && body[pos] == '\n') pos++;
+            }
+            return options;
+        }
+
+        /**
+         * The board analysis alone, as {@code {"pcbInfo": …}} — the second half of a request that
+         * asked for {@code analysis=later}. The set is parsed again for it: the two requests share
+         * nothing but the body, since a host may answer each from a different (sandboxed) process.
+         */
+        static String analysisToJson(byte[] body) {
+            long start = System.currentTimeMillis();
+            ParsedSet parsed = parseSet(body);
+            StringBuilder json = new StringBuilder();
+            appendPcbInfo(json, parsed.layers(), parsed.classifications());
+            log.info("Analysis: {} layers in {}ms", parsed.layers().size(), System.currentTimeMillis() - start);
+            return "{" + json.substring(1) + "}";       // without the comma it leads with
+        }
+
+        /**
+         * As {@link #renderToJson(byte[])}, whatever the body's options say; without
+         * {@code analyse} the answer has no {@code pcbInfo} member at all, which is how the page
+         * knows to ask for it separately. On a dense board the analysis takes far longer than the
+         * drawing, and the board should not wait for it.
+         */
+        static String renderToJson(byte[] body, boolean analyse) {
             long startTime = System.currentTimeMillis();
             log.info("Rendering request body: {} bytes", body.length);
+            ParsedSet parsed = parseSet(body);
+            long parsedAt = System.currentTimeMillis();
+            List<MultiLayerSVGRenderer.Layer> layers = parsed.layers();
+            List<LayerMeta> layerMetas = parsed.metas();
+            List<ComponentPlacement> allComponents = parsed.components();
+            Map<String, LayerClassification> classifications = parsed.classifications();
+            List<FileWarnings> allWarnings = new ArrayList<>();
 
+            // Render all SVGs
+            log.info("Rendering {} layers...", layers.size());
+            // Merged paths: one element per Gerber object is what made a dense board zoom at a
+            // few frames a second in the layer view.
+            MultiLayerSVGRenderer renderer = new MultiLayerSVGRenderer().setBrowserOptimized(true);
+            String svg = renderer.render(layers);
+            String realisticTop = renderRealisticSide(layers, true);
+            String realisticBottom = renderRealisticSide(layers, false);
+            long drawnAt = System.currentTimeMillis();
+
+            // Collect warnings from the final layer documents — parse-time anomalies plus any
+            // drill re-alignment explanation recorded above.
+            for (MultiLayerSVGRenderer.Layer layer : layers) {
+                List<String> w = layer.isDrill() ? layer.getDrillDoc().getWarnings()
+                    : layer.isGerber() ? layer.getGerberDoc().getWarnings() : null;
+                if (w != null && !w.isEmpty()) {
+                    allWarnings.add(new FileWarnings(layer.getName(), new ArrayList<>(w)));
+                }
+            }
+
+            // Build JSON response
+            StringBuilder json = new StringBuilder();
+            json.append("{\"layers\":[");
+            boolean first = true;
+            for (LayerMeta m : layerMetas) {
+                if (!first) json.append(",");
+                first = false;
+                json.append("{\"name\":").append(escapeJson(m.name));
+                json.append(",\"id\":").append(escapeJson(m.id));
+                json.append(",\"color\":").append(escapeJson(m.color));
+                json.append(",\"type\":").append(escapeJson(m.type));
+                json.append(",\"layerType\":").append(escapeJson(m.layerType));
+                json.append(",\"layerNumber\":").append(m.layerNumber);
+                json.append("}");
+            }
+            json.append("],\"svg\":").append(escapeJson(svg));
+            json.append(",\"realisticTopSvg\":");
+            json.append(realisticTop != null ? escapeJson(realisticTop) : "null");
+            json.append(",\"realisticBottomSvg\":");
+            json.append(realisticBottom != null ? escapeJson(realisticBottom) : "null");
+
+            // Component placement data from PnP files
+            json.append(",\"components\":[");
+            boolean firstComp = true;
+            for (ComponentPlacement c : allComponents) {
+                if (!firstComp) json.append(",");
+                firstComp = false;
+                json.append("{\"refdes\":").append(escapeJson(c.getRefdes()));
+                json.append(",\"value\":").append(escapeJson(c.getValue()));
+                json.append(",\"footprint\":").append(escapeJson(c.getFootprint()));
+                json.append(",\"mountType\":").append(escapeJson(c.getMountType()));
+                json.append(",\"x\":").append(String.format(java.util.Locale.US, "%.4f", c.getX()));
+                json.append(",\"y\":").append(String.format(java.util.Locale.US, "%.4f", c.getY()));
+                json.append(",\"rotation\":").append(String.format(java.util.Locale.US, "%.2f", c.getRotation()));
+                json.append(",\"side\":").append(escapeJson(c.getSide()));
+                json.append("}");
+            }
+            json.append("]");
+
+            // Per-file parser warnings (truncated blocks, undefined apertures, bad
+            // coordinates, …). The viewer surfaces these in a dedicated tab.
+            json.append(",\"warnings\":[");
+            boolean firstW = true;
+            for (FileWarnings fw : allWarnings) {
+                if (!firstW) json.append(",");
+                firstW = false;
+                json.append("{\"file\":").append(escapeJson(fw.file));
+                json.append(",\"messages\":[");
+                boolean firstM = true;
+                for (String m : fw.messages) {
+                    if (!firstM) json.append(",");
+                    firstM = false;
+                    json.append(escapeJson(m));
+                }
+                json.append("]}");
+            }
+            json.append("]");
+
+            // Everything the library derives about the board itself, measured from the documents
+            // already parsed above — unless the page asked for it later, so the board need not
+            // wait for the checks.
+            if (analyse) {
+                appendPcbInfo(json, layers, classifications);
+            }
+
+            json.append("}");
+
+            long elapsed = System.currentTimeMillis() - startTime;
+            log.info("Render complete: {} layers in {}ms (parse {}, draw {}, the rest {})", layerMetas.size(),
+                elapsed, parsedAt - startTime, drawnAt - parsedAt, elapsed - (drawnAt - startTime));
+
+            return json.toString();
+        }
+        /** The layers, their metadata and components, as parsed and classified from a request body. */
+        record ParsedSet(List<MultiLayerSVGRenderer.Layer> layers, List<LayerMeta> metas,
+                         List<ComponentPlacement> components,
+                         Map<String, LayerClassification> classifications) {
+        }
+
+        /** Parse and classify a viewer request body; the drills come back aligned to the Gerbers. */
+        static ParsedSet parseSet(byte[] body) {
             GerberParser gerberParser = new GerberParser();
             ExcellonParser drillParser = new ExcellonParser();
 
             List<MultiLayerSVGRenderer.Layer> layers = new ArrayList<>();
             List<LayerMeta> layerMetas = new ArrayList<>();
             List<ComponentPlacement> allComponents = new ArrayList<>();
-            List<FileWarnings> allWarnings = new ArrayList<>();
             // What each file is, by name. The client's layer type wins — the user can correct it
             // in the dropdown, and a corrected outline changes how every copper layer is measured.
             Map<String, LayerClassification> classifications = new LinkedHashMap<>();
@@ -262,93 +438,7 @@ public class GerberViewerServer {
             // server re-detects on every request (cheap, deterministic) so the client never has
             // to track or echo offsets.
             layers = MultiLayerSVGRenderer.alignDrillLayers(layers);
-
-            // Render all SVGs
-            log.info("Rendering {} layers...", layers.size());
-            MultiLayerSVGRenderer renderer = new MultiLayerSVGRenderer();
-            String svg = renderer.render(layers);
-            String realisticTop = renderRealisticSide(layers, true);
-            String realisticBottom = renderRealisticSide(layers, false);
-
-            // Collect warnings from the final layer documents — parse-time anomalies plus any
-            // drill re-alignment explanation recorded above.
-            for (MultiLayerSVGRenderer.Layer layer : layers) {
-                List<String> w = layer.isDrill() ? layer.getDrillDoc().getWarnings()
-                    : layer.isGerber() ? layer.getGerberDoc().getWarnings() : null;
-                if (w != null && !w.isEmpty()) {
-                    allWarnings.add(new FileWarnings(layer.getName(), new ArrayList<>(w)));
-                }
-            }
-
-            // Build JSON response
-            StringBuilder json = new StringBuilder();
-            json.append("{\"layers\":[");
-            boolean first = true;
-            for (LayerMeta m : layerMetas) {
-                if (!first) json.append(",");
-                first = false;
-                json.append("{\"name\":").append(escapeJson(m.name));
-                json.append(",\"id\":").append(escapeJson(m.id));
-                json.append(",\"color\":").append(escapeJson(m.color));
-                json.append(",\"type\":").append(escapeJson(m.type));
-                json.append(",\"layerType\":").append(escapeJson(m.layerType));
-                json.append(",\"layerNumber\":").append(m.layerNumber);
-                json.append("}");
-            }
-            json.append("],\"svg\":").append(escapeJson(svg));
-            json.append(",\"realisticTopSvg\":");
-            json.append(realisticTop != null ? escapeJson(realisticTop) : "null");
-            json.append(",\"realisticBottomSvg\":");
-            json.append(realisticBottom != null ? escapeJson(realisticBottom) : "null");
-
-            // Component placement data from PnP files
-            json.append(",\"components\":[");
-            boolean firstComp = true;
-            for (ComponentPlacement c : allComponents) {
-                if (!firstComp) json.append(",");
-                firstComp = false;
-                json.append("{\"refdes\":").append(escapeJson(c.getRefdes()));
-                json.append(",\"value\":").append(escapeJson(c.getValue()));
-                json.append(",\"footprint\":").append(escapeJson(c.getFootprint()));
-                json.append(",\"mountType\":").append(escapeJson(c.getMountType()));
-                json.append(",\"x\":").append(String.format(java.util.Locale.US, "%.4f", c.getX()));
-                json.append(",\"y\":").append(String.format(java.util.Locale.US, "%.4f", c.getY()));
-                json.append(",\"rotation\":").append(String.format(java.util.Locale.US, "%.2f", c.getRotation()));
-                json.append(",\"side\":").append(escapeJson(c.getSide()));
-                json.append("}");
-            }
-            json.append("]");
-
-            // Per-file parser warnings (truncated blocks, undefined apertures, bad
-            // coordinates, …). The viewer surfaces these in a dedicated tab.
-            json.append(",\"warnings\":[");
-            boolean firstW = true;
-            for (FileWarnings fw : allWarnings) {
-                if (!firstW) json.append(",");
-                firstW = false;
-                json.append("{\"file\":").append(escapeJson(fw.file));
-                json.append(",\"messages\":[");
-                boolean firstM = true;
-                for (String m : fw.messages) {
-                    if (!firstM) json.append(",");
-                    firstM = false;
-                    json.append(escapeJson(m));
-                }
-                json.append("]}");
-            }
-            json.append("]");
-
-            // Everything the library derives about the board itself. Measured from the
-            // documents already parsed above — a viewer that renders a set has no business
-            // parsing it a second time to describe it.
-            appendPcbInfo(json, layers, classifications);
-
-            json.append("}");
-
-            long elapsed = System.currentTimeMillis() - startTime;
-            log.info("Render complete: {} layers in {}ms", layerMetas.size(), elapsed);
-
-            return json.toString();
+            return new ParsedSet(layers, layerMetas, allComponents, classifications);
         }
 
         /** Layer type the client sends when it has no opinion and the library should classify. */
@@ -1038,9 +1128,29 @@ public class GerberViewerServer {
     // cannot take the site down. Both entry points below take the viewer's own request body, so the
     // host never has to reimplement — and drift from — the flow the standalone server runs.
 
-    /** @see RenderHandler#renderToJson(byte[]) */
+    /**
+     * The viewer page says what it wants in the body ({@code analysis=later}, then a second
+     * request with {@code analysis=only}), so a host that forwards every body here serves both
+     * halves without knowing about either.
+     *
+     * @see RenderHandler#renderToJson(byte[])
+     */
     public static String renderToJson(byte[] body) {
         return RenderHandler.renderToJson(body);
+    }
+
+    /**
+     * As {@link #renderToJson(byte[])} with the choice made by the caller instead of the body:
+     * without {@code analyse} the answer carries no {@code pcbInfo}, and {@link #analysisToJson}
+     * is that part alone.
+     */
+    public static String renderToJson(byte[] body, boolean analyse) {
+        return RenderHandler.renderToJson(body, analyse);
+    }
+
+    /** The board analysis alone, as {@code {"pcbInfo": …}}. */
+    public static String analysisToJson(byte[] body) {
+        return RenderHandler.analysisToJson(body);
     }
 
     /** @see ThumbnailHandler#renderThumbnailPng(byte[], String, int, int, String, String) */
