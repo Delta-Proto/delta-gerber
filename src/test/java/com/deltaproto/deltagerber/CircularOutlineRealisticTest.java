@@ -106,6 +106,42 @@ public class CircularOutlineRealisticTest {
         assertBounds(board, 40.0);
     }
 
+    /**
+     * A circle the way KiCad draws it: two clockwise half arcs that meet on the horizontal
+     * through the centre.
+     */
+    private static String halves(int radiusNm) {
+        return "D11*\n" +
+            "X" + radiusNm + "Y0D02*\n" +
+            "G02*\n" +
+            "X-" + radiusNm + "Y0I-" + radiusNm + "J0D01*\n" +
+            "G01*\n" +
+            "X-" + radiusNm + "Y0D02*\n" +
+            "G02*\n" +
+            "X" + radiusNm + "Y0I" + radiusNm + "J0D01*\n" +
+            "G01*\n";
+    }
+
+    @Test
+    void concentricCirclesInHalvesAreTwoLoops() throws Exception {
+        // A ring: a round board with a round hole, each circle two half arcs split on the same
+        // line. The chord of a half arc is a diameter, and the other circle's split points lie
+        // on it. Tested against the chord, the four arcs were one component, chained into a
+        // single open path — no outline at all, so the edge was traced from the copper and the
+        // hole was filled in.
+        Shape board = boardClipShape(HEADER + halves(6_000_000) + halves(20_000_000) + "M02*\n");
+
+        assertFalse(board.contains(0.0, 0.0), "the hole must be a hole");
+        assertFalse(board.contains(0.0, 4.0), "the hole must be a hole above the split line");
+        assertFalse(board.contains(0.0, -4.0), "the hole must be a hole below the split line");
+        assertTrue(board.contains(13.0, 0.0), "the ring of board must survive");
+        assertTrue(board.contains(0.0, 13.0), "the ring of board must survive");
+        assertTrue(board.contains(0.0, -13.0), "the ring of board must survive");
+        assertFalse(board.contains(24.0, 0.0), "beyond the edge must be empty");
+
+        assertBounds(board, 40.0);
+    }
+
     /** The same round board edge, expressed as a G36 region rather than a stroked chain. */
     private static final String OUTER_CIRCLE_REGION =
         "G36*\n" +

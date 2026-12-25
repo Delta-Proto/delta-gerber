@@ -2122,7 +2122,7 @@ public class MultiLayerSVGRenderer {
          || distSq(a.endX, a.endY, b.endX, b.endY) <= toleranceSq) {
             return true;
         }
-        // Endpoint-on-interior (T-junctions) — arcs are treated as their chord here.
+        // Endpoint-on-interior (T-junctions).
         return pointOnSegment(b, a.startX, a.startY, toleranceSq)
             || pointOnSegment(b, a.endX, a.endY, toleranceSq)
             || pointOnSegment(a, b.startX, b.startY, toleranceSq)
@@ -2130,6 +2130,7 @@ public class MultiLayerSVGRenderer {
     }
 
     private static boolean pointOnSegment(Segment s, double px, double py, double toleranceSq) {
+        if (s.isArc) return pointOnArc(s, px, py, Math.sqrt(toleranceSq));
         double dx = s.endX - s.startX, dy = s.endY - s.startY;
         double lenSq = dx * dx + dy * dy;
         if (lenSq < 1e-12) return false;
@@ -2137,6 +2138,33 @@ public class MultiLayerSVGRenderer {
         if (t < 0 || t > 1) return false;
         double qx = s.startX + t * dx - px, qy = s.startY + t * dy - py;
         return qx * qx + qy * qy <= toleranceSq;
+    }
+
+    /**
+     * Whether a point lies on an arc — on its circle and within its sweep.
+     *
+     * <p>The chord is no stand-in for this. The chord of a half circle is a diameter, so every
+     * circle concentric with it that is split on the same line has both its split points on that
+     * chord: a round board with a round hole, each drawn as two halves, read as one tangled
+     * component instead of two loops.
+     */
+    private static boolean pointOnArc(Segment s, double px, double py, double tolerance) {
+        double dist = Math.hypot(px - s.centerX, py - s.centerY);
+        if (Math.abs(dist - s.radius) > tolerance) return false;
+        if (s.radius < 1e-9) return false;
+        double twoPi = 2 * Math.PI;
+        double a0 = Math.atan2(s.startY - s.centerY, s.startX - s.centerX);
+        double a1 = Math.atan2(s.endY - s.centerY, s.endX - s.centerX);
+        double ap = Math.atan2(py - s.centerY, px - s.centerX);
+        // Angles run counter-clockwise; a clockwise arc sweeps them downwards.
+        double sweep = s.clockwise ? a0 - a1 : a1 - a0;
+        double offset = s.clockwise ? a0 - ap : ap - a0;
+        sweep = ((sweep % twoPi) + twoPi) % twoPi;
+        offset = ((offset % twoPi) + twoPi) % twoPi;
+        double slack = tolerance / s.radius;
+        // Coincident ends are a full circle, which every angle is on.
+        if (sweep <= slack) return true;
+        return offset <= sweep + slack || offset >= twoPi - slack;
     }
 
     /**
